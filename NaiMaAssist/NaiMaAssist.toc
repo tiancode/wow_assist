@@ -1,0 +1,12 @@
+## Interface: 16001
+## Title: 奶妈小助手 | NaiMa Assist
+## Notes: 新手萨满点击治疗，小队中自己排首位，其他队员按职责排序。团本按小队分栏，附按键练习。
+## Author: Local personal addon
+## Version: 1.4.9
+## SavedVariables: NaiMaAssistDB
+## SavedVariablesPerCharacter: NaiMaAssistCharDB
+## DefaultState: enabled
+## IconTexture: Interface\Icons\Spell_Nature_HealingWaveGreater
+Model.lua
+Training.lua
+Core.lua

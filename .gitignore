@@ -1,0 +1,9 @@
+/.codex/
+/.aws/
+/backups/
+/downloads/
+/staging/
+/install-manifest.json
+
+__pycache__/
+*.pyc
