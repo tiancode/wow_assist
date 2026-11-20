@@ -1,6 +1,7 @@
 local _, ns = ...
 local public = ns.Public
 local units, effects = {}, {}
+local PRESENT, FROM_NPC = 1, 2
 
 -- A cleansing pulse affects the shaman's own party, including in a raid.
 function ns.PartyChanged()
@@ -29,12 +30,15 @@ local function Readable(value)
     return public(value) and type(value) == "table" and (not canaccesstable or canaccesstable(value))
 end
 
+local function EmptyList(list)
+    return public(list) and (list == nil or (Readable(list) and next(list) == nil))
+end
+
 -- A purely beneficial addition cannot change a previously scanned harmful aura.
 local function HelpfulOnly(update)
     if not Readable(update) or not public(update.isFullUpdate) or update.isFullUpdate then return false end
     local added, removed, updated = update.addedAuras, update.removedAuraInstanceIDs, update.updatedAuraInstanceIDs
-    if not Readable(added) or not public(removed) or not public(updated) then return false end
-    if removed or updated then return false end
+    if not Readable(added) or not EmptyList(removed) or not EmptyList(updated) then return false end
     for _, aura in ipairs(added) do
         if not Readable(aura) or not public(aura.isHelpful) or not aura.isHelpful then return false end
     end
@@ -46,8 +50,8 @@ function ns.ReadPartyAura(unit, update)
     if HelpfulOnly(update) then return false end
     local get = C_UnitAuras and C_UnitAuras.GetAuraDataByIndex
     local exists, dead = UnitExists(unit), UnitIsDeadOrGhost(unit)
-    local poison, disease, unsafePoison, unsafeDisease, npcSource = false, false, false, false, false
-    local unsafeSleep = false
+    local poison, disease = 0, 0
+    local unsafePoison, unsafeDisease, unsafeSleep = false, false, false
     if get and public(exists) and exists and public(dead) and not dead then
         local index = 1
         while true do
@@ -66,8 +70,10 @@ function ns.ReadPartyAura(unit, update)
                         guid = UnitGUID(source)
                     end
                     if public(controlled) and not controlled then
-                        if kind == "Poison" then poison = true else disease = true end
-                        if public(guid) and type(guid) == "string" and guid:match("^Creature%-") then npcSource = true end
+                        local sourceLevel = PRESENT
+                        if public(guid) and type(guid) == "string" and guid:match("^Creature%-") then sourceLevel = FROM_NPC end
+                        if kind == "Poison" then poison = math.max(poison, sourceLevel)
+                        else disease = math.max(disease, sourceLevel) end
                     end
                 end
             end
@@ -75,14 +81,14 @@ function ns.ReadPartyAura(unit, update)
         end
     end
     local old = effects[unit]
-    if not (poison or disease or unsafePoison or unsafeDisease) then
+    if poison == 0 and disease == 0 and not unsafePoison and not unsafeDisease then
         effects[unit] = nil
         return old ~= nil
     end
     if old and old.poison == poison and old.disease == disease and old.unsafePoison == unsafePoison
-        and old.unsafeDisease == unsafeDisease and old.npcSource == npcSource and old.unsafeSleep == unsafeSleep then return false end
+        and old.unsafeDisease == unsafeDisease and old.unsafeSleep == unsafeSleep then return false end
     effects[unit] = { poison = poison, disease = disease, unsafePoison = unsafePoison,
-        unsafeDisease = unsafeDisease, npcSource = npcSource, unsafeSleep = unsafeSleep }
+        unsafeDisease = unsafeDisease, unsafeSleep = unsafeSleep }
     return true
 end
 
@@ -90,16 +96,15 @@ function ns.ScanParty()
     for unit in pairs(units) do ns.ReadPartyAura(unit) end
 end
 
-function ns.PartyDispels()
-    local poison, disease, unsafePoison, unsafeDisease, npcSource = false, false, false, false, false
-    local unsafeSleep = false
+function ns.PartyDispels(requireNPC)
+    local minimum = requireNPC and FROM_NPC or PRESENT
+    local poison, disease, unsafePoison, unsafeDisease, unsafeSleep = false, false, false, false, false
     for _, member in pairs(effects) do
-        poison = poison or member.poison
-        disease = disease or member.disease
+        poison = poison or member.poison >= minimum
+        disease = disease or member.disease >= minimum
         unsafePoison = unsafePoison or member.unsafePoison
         unsafeDisease = unsafeDisease or member.unsafeDisease
-        npcSource = npcSource or member.npcSource
         unsafeSleep = unsafeSleep or member.unsafeSleep
     end
-    return poison, disease, unsafePoison, unsafeDisease, npcSource, unsafeSleep
+    return poison, disease, unsafePoison, unsafeDisease, unsafeSleep
 end

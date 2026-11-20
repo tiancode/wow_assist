@@ -7,13 +7,15 @@ local buttons = {}
 local indexedBar, childCount
 local area, outdoors, pve, inCombat, instanceID, encounter, cleared
 local targetRule, bossRule, encounterRule, rules
-local targetKey, bossKey, encounterKey, lastKey
+local targetKey, bossKey, encounterKey
 local targetUnit = "target"
-local completed = {}
-local observed, combined, included = {}, {}, {}
+local progressByKey = {}
+local completed
+local combined, included = {}, {}
 local order = { 8143, 8166, 8170, 8184, 8181, 10595, 8177 }
 local water = { [8166] = true, [8170] = true, [8184] = true }
 local air = { [10595] = true, [8177] = true }
+local resistance = { [8184] = true, [8181] = true, [10595] = true }
 local settlingUntil = 0
 
 local function HideMark()
@@ -123,26 +125,50 @@ local function Refresh()
     HideMark()
 end
 
-local function Context(npcAura)
+local function Context(eligibleDispel)
     if not pve or cleared then return end
     if encounter then return encounterRule, encounterKey or encounter end
     if bossKey then return bossRule, bossKey end
-    if targetKey and targetRule then return targetRule, targetKey end
-    if targetKey then return nil, targetKey end
-    if inCombat and (not outdoors or npcAura) then return nil, "combat" end
+    if targetKey then return targetRule, targetKey end
+    if inCombat and (not outdoors or eligibleDispel) then return nil, "combat" end
+end
+
+local function ProgressFor(key)
+    local progress = progressByKey[key]
+    -- Join any casts made before the encounter acquired a public identity with its pre-pull casts.
+    local unidentified = encounter and key ~= -1 and progressByKey[-1]
+    if unidentified then
+        if progress then
+            for id in pairs(unidentified.completed) do progress.completed[id] = true end
+            for id in pairs(unidentified.observed) do progress.observed[id] = true end
+            progress.lastResistance = unidentified.lastResistance or progress.lastResistance
+        else
+            progress = unidentified
+            progressByKey[key] = progress
+        end
+        progressByKey[-1] = nil
+    end
+    if not progress then
+        -- Outside a pull only the most recent pre-pull recommendation needs to survive.
+        if not inCombat and not encounter then wipe(progressByKey) end
+        progress = { completed = {}, observed = {} }
+        progressByKey[key] = progress
+    end
+    return progress
 end
 
 SelectRules = function()
-    local poison, disease, unsafePoison, unsafeDisease, npcAura, unsafeSleep
-    if pve and inCombat then poison, disease, unsafePoison, unsafeDisease, npcAura, unsafeSleep = ns.PartyDispels() end
-    local base, key = Context(npcAura)
-    rules = nil
+    local poison, disease, unsafePoison, unsafeDisease, unsafeSleep
+    if pve and inCombat then
+        local requireNPC = outdoors and not (encounter or bossKey or targetKey)
+        poison, disease, unsafePoison, unsafeDisease, unsafeSleep = ns.PartyDispels(requireNPC)
+    end
+    local base, key = Context(poison or disease)
+    rules, completed = nil, nil
     if key then
-        if key ~= lastKey then
-            wipe(completed)
-            wipe(observed)
-            lastKey = key
-        end
+        local progress = ProgressFor(key)
+        completed = progress.completed
+        local observed = progress.observed
         wipe(combined)
         wipe(included)
         local blocked = ns.encounterBlocks[key]
@@ -162,7 +188,9 @@ SelectRules = function()
         if observed[8166] then Add(8166) end
         if observed[8170] then Add(8170) end
         if base then for _, id in ipairs(base) do Add(id) end end
-        for _, id in ipairs(order) do if observed[id] then Add(id) end end
+        for _, id in ipairs(order) do
+            if observed[id] and (not ns.changingSchool[key] or not resistance[id] or id == progress.lastResistance) then Add(id) end
+        end
         if pending then rules = combined end
     end
     if rules then
@@ -208,14 +236,29 @@ local function ReadTargets()
     if pve and not outdoors then
         for i = 1, MAX_BOSS_FRAMES or 5 do
             local candidate, key = CreatureRule("boss" .. i)
-            if candidate then bossRule, bossKey = candidate, key; break end
-            bossKey = bossKey or key
+            if candidate and type(key) == "number" then bossRule, bossKey = candidate, key; break end
+            if not bossRule then
+                if candidate then bossRule, bossKey = candidate, key
+                elseif not bossKey or (type(key) == "number" and type(bossKey) ~= "number") then bossKey = key end
+            end
         end
     end
-    if encounter and not encounterRule and bossRule and (encounter == -1 or encounter == bossKey or type(bossKey) == "string") then
+    if encounter == -1 then
+        if type(bossKey) == "number" then
+            encounterRule, encounterKey = bossRule, bossKey
+        elseif encounterKey == -1 or type(encounterKey) == "string" then
+            if ns.encounterBlocks[targetKey] then encounterRule, encounterKey = targetRule, targetKey
+            elseif bossRule then encounterRule, encounterKey = bossRule, bossKey end
+        end
+    elseif encounter and not encounterRule and bossRule and (encounter == bossKey or type(bossKey) == "string") then
         encounterRule, encounterKey = bossRule, bossKey
     end
     SelectRules()
+end
+
+local function SetCombat(active)
+    if inCombat and not active and not encounter then wipe(progressByKey) end
+    inCombat = active
 end
 
 local function EnterArea(reset)
@@ -223,14 +266,15 @@ local function EnterArea(reset)
     if not public(map) then map = nil end
     if not public(kind) then kind = nil end
     if reset or map ~= instanceID then
-        encounter, encounterRule, encounterKey, lastKey = nil, nil, nil, nil
+        encounter, encounterRule, encounterKey = nil, nil, nil
+        wipe(progressByKey)
         cleared, settlingUntil = false, 0
     end
     instanceID, outdoors = map, kind == "none"
     pve = outdoors or kind == "party" or kind == "raid" or kind == "scenario"
     area = (kind == "party" or kind == "raid") and ns.instances[map] or nil
     local combat = UnitAffectingCombat and UnitAffectingCombat("player")
-    inCombat = public(combat) and combat == true
+    SetCombat(public(combat) and combat == true)
     ns.PartyChanged()
     if pve and inCombat then ns.ScanParty() end
     ReadTargets()
@@ -255,11 +299,10 @@ local function EnemyCast(unit, spell)
         end
         if not matched then return end
     end
+    local progress = ProgressFor(key)
     for _, id in ipairs(options) do
-        if ns.changingSchool[key] and (id == 8184 or id == 8181 or id == 10595) then
-            observed[8184], observed[8181], observed[10595] = nil, nil, nil
-        end
-        observed[id] = true
+        if resistance[id] then progress.lastResistance = id end
+        progress.observed[id] = true
     end
     SelectRules()
 end
@@ -281,7 +324,8 @@ events:SetScript("OnEvent", function(self, event, ...)
     elseif event == "PLAYER_LEAVING_WORLD" then
         area, outdoors, encounter, encounterRule, targetRule, bossRule = nil, false, nil, nil, nil, nil
         pve, inCombat = false, false
-        encounterKey, targetKey, bossKey, lastKey = nil, nil, nil, nil
+        encounterKey, targetKey, bossKey = nil, nil, nil
+        wipe(progressByKey)
         SelectRules()
     elseif event == "PLAYER_ENTERING_WORLD" or event == "ZONE_CHANGED_NEW_AREA" then
         EnterArea(event == "PLAYER_ENTERING_WORLD")
@@ -290,27 +334,37 @@ events:SetScript("OnEvent", function(self, event, ...)
     elseif event == "UNIT_TARGET" then
         if pve and inCombat and targetUnit == "targettarget" then ReadTargets() end
     elseif event == "PLAYER_REGEN_ENABLED" or event == "PLAYER_REGEN_DISABLED" or event == "GROUP_ROSTER_UPDATE" then
-        if event ~= "GROUP_ROSTER_UPDATE" then inCombat = event == "PLAYER_REGEN_DISABLED" end
+        if event ~= "GROUP_ROSTER_UPDATE" then SetCombat(event == "PLAYER_REGEN_DISABLED") end
         ns.PartyChanged()
         if pve and inCombat then ns.ScanParty() end
-        if event == "PLAYER_REGEN_ENABLED" then wipe(observed) end
         ReadTargets()
     elseif event == "UNIT_AURA" then
         if pve and inCombat and ns.ReadPartyAura(first, select(2, ...)) then SelectRules() end
     elseif event == "UNIT_FLAGS" then
         if targetKey and not LiveEnemy(targetUnit) then ReadTargets() end
     elseif event == "ENCOUNTER_START" then
-        -- A public boss unit can identify a fight even when its encounter ID is unavailable.
         encounter = public(first) and first or -1
-        encounterRule, encounterKey = area and area.encounters[encounter], encounter
+        encounterKey = encounter
+        -- The pre-pull boss may already have become unreadable when the encounter starts.
+        if encounter == -1 then
+            if type(bossKey) == "number" then encounterKey = bossKey
+            elseif ns.encounterBlocks[targetKey] then encounterKey = targetKey end
+        end
+        encounterRule = area and area.encounters[encounterKey]
         ReadTargets()
     elseif event == "ENCOUNTER_END" then
         local success = select(5, ...)
         if encounter and encounter ~= -1 and public(first) and first and first ~= encounter then return end
         if area and area.finalEncounter and public(first) and area.finalEncounter == first
             and public(success) and success == 1 then cleared = true end
+        if inCombat then
+            if encounter then progressByKey[encounter] = nil end
+            if encounterKey then progressByKey[encounterKey] = nil end
+        else
+            wipe(progressByKey)
+        end
         encounter, encounterRule, bossRule, targetRule = nil, nil, nil, nil
-        encounterKey, targetKey, bossKey, lastKey = nil, nil, nil, nil
+        encounterKey, targetKey, bossKey = nil, nil, nil
         ns.PartyChanged()
         SelectRules()
     elseif event:match("^UNIT_SPELLCAST") and not public(first) then
@@ -320,7 +374,10 @@ events:SetScript("OnEvent", function(self, event, ...)
     elseif event == "UNIT_SPELLCAST_SUCCEEDED" then
         local spell = select(3, ...)
         settlingUntil = GetTime() + 0.65
-        if ns.RecordCast(spell, rules, completed) then SelectRules() end
+        if public(spell) and spell == 36936 then -- Totemic Recall
+            for _, progress in pairs(progressByKey) do wipe(progress.completed) end
+            SelectRules()
+        elseif ns.RecordCast(spell, rules, completed) then SelectRules() end
         HideMark()
     elseif event == "UNIT_SPELLCAST_START" or event == "UNIT_SPELLCAST_CHANNEL_START" then
         HideMark()

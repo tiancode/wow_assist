@@ -1456,6 +1456,48 @@ local function expectMemberHealth(card, member)
     expectColor(card.health, { member.health / member.maxHealth, 0, 0 }, "member gradient")
 end
 
+test("three unchanged raid roster events in one frame refresh the 40 cards only once", function()
+    loginWithHealing(40)
+    combat = true
+    fire("PLAYER_REGEN_DISABLED")
+    local counts = countCalls({ "UnitGetDetailedHealPrediction", "UnitClass", "UnitPower" }, function()
+        for i = 1, 3 do fire("GROUP_ROSTER_UPDATE") end
+        drawFrame()
+    end)
+    for name, count in pairs(counts) do assert(count == 40, name .. " called " .. count .. " times") end
+    assert(not listeners.UNIT_HEALTH.OnUpdate)
+    fire("GROUP_ROSTER_UPDATE")
+    unitData.raid12 = { health = 40, power = 35 }
+    drawFrame()
+    assert(cards.raid12.health.value == 40 and cards.raid12.power.value == 35)
+end)
+
+test("a replacement mid-burst gets its own health, power and clamped forecast immediately", function()
+    local unit, restricted = "raid17", {}
+    for _, getGUID in ipairs({ defaultGUID, function() return restricted end, noop }) do
+        loginWithHealing(40, getGUID)
+        issecretvalue = function(value) return rawequal(value, restricted) end
+        local card = cards[unit]
+        local first = { name = "Same", guid = "A", health = 90, maxHealth = 100, power = 8, incoming = 80 }
+        unitData[unit] = first
+        fire("UNIT_CONNECTION", unit)
+        combat = true
+        fire("PLAYER_REGEN_DISABLED")
+        fire("GROUP_ROSTER_UPDATE")
+        fire("UNIT_HEAL_PREDICTION", unit)
+        local nextMember = { name = "Same", guid = "B", health = 30, maxHealth = 60, power = 44, incoming = 200 }
+        unitData[unit] = nextMember
+        fire("GROUP_ROSTER_UPDATE")
+        expectMemberHealth(card, nextMember)
+        assert(card.power.value == 44 and card.attributes.macrotext1 == "/cast [@raid17,help,nodead] 治疗波")
+        fire("GROUP_ROSTER_UPDATE")
+        nextMember.health, nextMember.incoming = 22, 12
+        drawFrame()
+        expectMemberHealth(card, nextMember)
+        assert(not listeners.UNIT_HEALTH.OnUpdate)
+    end
+end)
+
 test("the gray palette follows live health and clamped heals across raid-slot replacements in combat", function()
     loginWithHealing(40)
     local near = false

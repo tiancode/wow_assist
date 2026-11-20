@@ -31,12 +31,7 @@ local function RecordSpell(id, rules, completed)
 end
 
 function ns.RecordCast(id, rules, completed)
-    if not public(id) or type(id) ~= "number" then return end
-    if id == 36936 then -- Totemic Recall starts the recommendations over.
-        wipe(completed)
-        return true
-    end
-    if not rules then return end
+    if not rules or not public(id) or type(id) ~= "number" then return end
     local page = callPages[id]
     if not page then
         return RecordSpell(id, rules, completed)

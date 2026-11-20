@@ -254,6 +254,31 @@ test("public boss units can identify an encounter after its ID is hidden", funct
     s.units.boss1.guid = hidden; target(nil); lights(8181)
     event("ENCOUNTER_END", 2785, "", 1, 5, 0); lights(nil)
 end)
+test("a known boss keeps its dispel exceptions while the encounter ID and boss frames are unavailable", function()
+    for _, row in ipairs({
+        { 531, 15509, 714, "Poison", 3358, 10595 },
+        { 533, 15931, 1111, "Disease", 3427, 10595 },
+        { 309, 14834, 793, "Poison", 3358, 8143 },
+    }) do
+        zone("raid", row[1]); target(row[2]); s.units.party1 = {}; combat(true)
+        s.auras.party1 = { { spellId = row[5], dispelName = row[4] } }
+        event("UNIT_AURA", "party1"); lights(row[6])
+        if row[3] == 1111 then s.units.target.guid = hidden end
+        event("ENCOUNTER_START", hidden); lights(row[6])
+        target(nil); lights(row[6])
+        creature("boss1", row[2]); event("INSTANCE_ENCOUNTER_ENGAGE_UNIT"); lights(row[6])
+        cast(row[6]); advance(1); lights(nil)
+        creature("boss1", nil); event("ENCOUNTER_END", row[3], "", 9, 40, 0)
+        combat(false)
+    end
+end)
+test("a confirmed boss frame takes precedence over the provisional dispel exception", function()
+    zone("raid", 531); target(15509); s.units.party1 = {}; combat(true)
+    s.auras.party1 = { { spellId = 3358, dispelName = "Poison" } }; event("UNIT_AURA", "party1")
+    event("ENCOUNTER_START", hidden); lights(10595)
+    creature("boss1", 15516); event("INSTANCE_ENCOUNTER_ENGAGE_UNIT"); lights(8166)
+    creature("boss1", nil); target(15509); lights(8166)
+end)
 test("all water recommendations ignore an existing Mana Tide", function()
     placed(3, 17359); target(4697); lights(8166)
     zone("party", 129); target(7356); lights(8170)
@@ -317,6 +342,31 @@ test("two creatures of the same species get separate recommendations", function(
     target(nil); target(4697); advance(); lights(nil)
     target(4697, "000002"); lights(8166)
 end)
+test("switching targets keeps each creature's casts and observations until combat ends", function()
+    zone("party", 43); target(5048, "A"); cast(8166); advance(1); combat(true)
+    target(5048, "B"); lights(8166)
+    target(5048, "A"); lights(nil)
+    target(999992); event("UNIT_SPELLCAST_START", "target", nil, 12737); lights(8181)
+    target(60); lights(nil)
+    target(999992); lights(8181)
+    cast(8181); advance(1); lights(nil)
+    target(5048, "A"); lights(nil)
+    cast(36936); advance(1); lights(8166)
+    target(999992); lights(8181)
+    combat(false); lights(nil)
+    combat(true); lights(nil)
+end)
+test("a healer without an enemy target gets a new dispel recommendation on each pull", function()
+    zone("party", 43); s.units.target, s.units.party1 = { friendly = true }, {}
+    for pull = 1, 2 do
+        combat(true)
+        s.auras.party1 = { { spellId = 3358, dispelName = "Poison" } }
+        event("UNIT_AURA", "party1"); lights(8166)
+        cast(8166); advance(1); lights(nil)
+        s.auras.party1 = {}; event("UNIT_AURA", "party1")
+        combat(false); lights(nil)
+    end
+end)
 test("a boss keeps pre-pull progress through healing and starts fresh on a new pull", function()
     zone("party", 43); target(3669); cast(8143); advance(1); lights(8166)
     creature("boss1", 3669); event("INSTANCE_ENCOUNTER_ENGAGE_UNIT"); lights(8166)
@@ -324,6 +374,18 @@ test("a boss keeps pre-pull progress through healing and starts fresh on a new p
     cast(8166); advance(1); lights(nil)
     target(5048); lights(nil)
     creature("boss1", nil); event("ENCOUNTER_END", 586, "", 1, 5, 0); lights(nil)
+    event("ENCOUNTER_START", 586); lights(8143)
+end)
+test("boss identification joins pre-pull and early encounter casts and survives a brief combat drop", function()
+    zone("party", 43); target(3669); cast(8143); advance(1); lights(8166)
+    s.units.party1 = {}; combat(true)
+    s.auras.party1 = { { spellId = 3358, dispelName = "Poison" } }; event("UNIT_AURA", "party1")
+    event("ENCOUNTER_START", hidden); lights(8166)
+    cast(8166); advance(1); lights(nil)
+    creature("boss1", 3669); event("INSTANCE_ENCOUNTER_ENGAGE_UNIT"); lights(nil)
+    combat(false); target(nil); combat(true); lights(nil)
+    creature("boss1", nil); event("ENCOUNTER_END", 586, "", 1, 5, 0)
+    s.auras.party1 = {}; combat(false)
     event("ENCOUNTER_START", 586); lights(8143)
 end)
 test("different bosses with the same recommendation start independently", function()
@@ -433,6 +495,28 @@ test("raid auras use the shaman's current subgroup and skip helpful-only updates
     s.raid = { 2, 1, 2 }; event("GROUP_ROSTER_UPDATE"); lights(8170)
     s.auras.raid3 = {}; event("UNIT_AURA", "raid3", { removedAuraInstanceIDs = { 42 } }); lights(nil)
 end)
+test("helpful additions with empty change lists skip scans, ambiguous updates still rescan", function()
+    zone("party", 43); s.units.party1 = {}; combat(true)
+    local helpful = { addedAuras = { { isHelpful = true } }, removedAuraInstanceIDs = {}, updatedAuraInstanceIDs = {} }
+    local reads = s.auraReads.party1
+    for i = 1, 50 do event("UNIT_AURA", "party1", helpful) end
+    eq(s.auraReads.party1, reads)
+    local opaque = {}
+    canaccesstable = function(value) return value ~= opaque end
+    for _, update in ipairs({
+        { isFullUpdate = true, addedAuras = {} },
+        { addedAuras = { { isHelpful = false } } },
+        { addedAuras = { { isHelpful = hidden } } },
+        { addedAuras = {}, removedAuraInstanceIDs = { 17 } },
+        { addedAuras = {}, updatedAuraInstanceIDs = { 18 } },
+        { addedAuras = {}, updatedAuraInstanceIDs = hidden },
+        { addedAuras = {}, removedAuraInstanceIDs = opaque },
+    }) do
+        event("UNIT_AURA", "party1", update)
+        reads = reads + 1; eq(s.auraReads.party1, reads)
+    end
+    canaccesstable = nil
+end)
 test("Huhuran and Grobbulus suppress unsafe dispels even with other harmful effects", function()
     s.units.party1 = {}
     s.auras.party1 = { { spellId = 3358, dispelName = "Poison" } }
@@ -461,6 +545,19 @@ test("outdoor aura without a hostile target needs an identified NPC source", fun
     event("UNIT_AURA", "party1"); lights(8166)
     combat(false); lights(nil)
 end)
+test("outdoor poison and disease each need their own NPC source", function()
+    s.units.party1, s.units.party2 = {}, {}; creature("party2target", 999995); combat(true)
+    local poison = { spellId = 3358, dispelName = "Poison" }
+    local disease = { spellId = 3427, dispelName = "Disease", sourceUnit = "party2target" }
+    s.auras.party1 = { poison }; event("UNIT_AURA", "party1"); lights(nil)
+    s.auras.party2 = { disease }; event("UNIT_AURA", "party2"); lights(8170)
+    s.auras.party2 = {}; event("UNIT_AURA", "party2"); lights(nil)
+    s.auras.party1 = { disease, poison }; event("UNIT_AURA", "party1"); lights(8170)
+    poison.sourceUnit, disease.sourceUnit = "party2target", nil
+    event("UNIT_AURA", "party1"); lights(8166)
+    poison.sourceUnit = nil; event("UNIT_AURA", "party1"); lights(nil)
+    target(60); lights(8166)
+end)
 test("Hakkar's protective poison blocks cleansing without suppressing a useful Tremor", function()
     zone("raid", 309); target(999991); s.units.party1 = {}; combat(true)
     s.auras.party1 = { { spellId = 3358, dispelName = "Poison" }, { spellId = 24321, dispelName = hidden } }
@@ -480,6 +577,14 @@ test("Nanaya changes the pending resistance when a new crystal attack is seen", 
     event("UNIT_SPELLCAST_START", "target", nil, 9532); lights(10595)
     cast(10595); advance(1); lights(nil)
     event("UNIT_SPELLCAST_START", "target", nil, 12737); lights(8181)
+end)
+test("identifying Nanaya after a new crystal attack keeps the latest school", function()
+    zone("party", 3001); target(261809); combat(true)
+    event("UNIT_SPELLCAST_START", "target", nil, 12737); lights(8181)
+    event("ENCOUNTER_START", hidden); lights(nil)
+    creature("boss1", 261809)
+    event("UNIT_SPELLCAST_START", "boss1", nil, 9532); lights(10595)
+    event("INSTANCE_ENCOUNTER_ENGAGE_UNIT"); lights(10595)
 end)
 test("PvP, player pets and protected aura fields never create a recommendation", function()
     zone("arena", 1); target(30); combat(true); event("UNIT_SPELLCAST_START", "target", nil, 5782); lights(nil)

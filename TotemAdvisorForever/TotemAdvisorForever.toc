@@ -1,7 +1,7 @@
 ## Interface: 16001
 ## Title: 图腾推荐 | Totem Advisor
 ## Notes: 在 Simple Totems 图腾栏上标出当前战斗值得施放的一个图腾。
-## Version: 1.1.0
+## Version: 1.1.1
 ## Dependencies: SimpleTotemsForever
 ## IconTexture: Interface\Icons\Spell_Nature_PoisonCleansingTotem
 Rules.lua

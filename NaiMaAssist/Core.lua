@@ -1,6 +1,6 @@
 local addonName, A = ...
 local cards, resolvedBindings, visibleCardsByUnit = {}, {}, {}
-local pendingPredictions, predictionRetries = {}, {}
+local pendingUpdates, predictionRetries = {}, {}
 local anchor, screenAnchor, partyRoot, raidRoot, raidGrid, legend
 local previewRoot, helpPanel
 local partyCards, raidCards = {}, {}
@@ -259,6 +259,7 @@ local function UpdateIdentity(card)
     local unit = card.unit
     local name = UnitName(unit)
     card.nameText:SetText(name)
+    card.occupantName = not Secret(name) and name or nil
     local _, class = UnitClass(unit)
     local coords = not Secret(class) and CLASS_COORDS[class]
     if coords then
@@ -358,7 +359,7 @@ end
 local function ClearAbsentCard(card)
     -- A visible slot can acquire a new occupant before its queued draw.
     predictionRetries[card] = nil
-    card.occupantGUID, card.healthInactive = nil, nil
+    card.occupantGUID, card.occupantName, card.healthInactive = nil, nil, nil
     card.nameText:SetText("")
     card.role:SetText("")
     card.classIcon:Hide()
@@ -381,13 +382,20 @@ local function RefreshHealth(card, reason)
         if card.calculator and reason == "health" then return true end
     end
     local sameMember = guid and guid == card.occupantGUID
+    if reason == "roster" then
+        if sameMember then
+            local name = UnitName(card.unit)
+            if not Secret(name) and name and name == card.occupantName then return true end
+        end
+        reason = "full"
+    end
     if not sameMember or reason == "full" or reason == "name" then
         UpdateIdentity(card)
-        if reason == "name" and sameMember and pendingPredictions[card] then return end
+        if reason == "name" and sameMember and pendingUpdates[card] then return end
         DrawHealth(card, true, guid and not sameMember)
         -- A completed full refresh covers deferred health work. An explicit heal notification still needs its frame-end read.
-        if reason == "full" and pendingPredictions[card] == "health" and not predictionRetries[card] then
-            pendingPredictions[card] = nil
+        if reason == "full" and pendingUpdates[card] == "health" and not predictionRetries[card] then
+            pendingUpdates[card] = nil
         end
         UpdatePower(card)
         UpdateRange(card)
@@ -397,41 +405,47 @@ local function RefreshHealth(card, reason)
     return DrawHealth(card, reason == "prediction")
 end
 
-local function FlushPredictions(frame)
-    for card in pairs(pendingPredictions) do
-        pendingPredictions[card] = nil
-        Safe(RefreshHealth, card, "prediction")
+local function FlushUpdates(frame)
+    for card, reason in pairs(pendingUpdates) do
+        pendingUpdates[card] = nil
+        Safe(RefreshHealth, card, reason == "full" and "full" or "prediction")
     end
-    if not next(pendingPredictions) then frame:SetScript("OnUpdate", nil) end
+    if not next(pendingUpdates) then frame:SetScript("OnUpdate", nil) end
 end
 
-local function QueuePrediction(card, reason)
-    if not card.calculator or pendingPredictions[card] == "prediction" then return end
-    if not next(pendingPredictions) then events:SetScript("OnUpdate", FlushPredictions) end
-    pendingPredictions[card] = reason or "prediction"
+local function QueueUpdate(card, reason)
+    -- A full frame-end draw also samples the latest explicitly notified heal.
+    local pending = pendingUpdates[card]
+    if pending == reason or pending == "full" or (pending == "prediction" and reason == "health") then return end
+    if not pending and not next(pendingUpdates) then events:SetScript("OnUpdate", FlushUpdates) end
+    pendingUpdates[card] = reason
+end
+
+local function QueuePrediction(card)
+    if card.calculator then QueueUpdate(card, "prediction") end
 end
 
 local function UpdateHealth(card)
-    if RefreshHealth(card, "health") then QueuePrediction(card, "health") end
+    if RefreshHealth(card, "health") then QueueUpdate(card, "health") end
 end
 
-local function UpdateCard(card)
-    RefreshHealth(card, "full")
+local function UpdateCard(card, reason)
+    if RefreshHealth(card, reason or "full") then QueueUpdate(card, "full") end
 end
 
-local function SyncVisibleCard(card)
+local function SyncVisibleCard(card, rosterChanged)
     if card:IsVisible() then
+        local alreadyVisible = visibleCardsByUnit[card.unit]
         visibleCardsByUnit[card.unit] = card
-        Safe(UpdateCard, card)
+        Safe(UpdateCard, card, rosterChanged and alreadyVisible and "roster" or "full")
     else
         visibleCardsByUnit[card.unit] = nil
-        pendingPredictions[card], predictionRetries[card] = nil, nil
+        pendingUpdates[card], predictionRetries[card] = nil, nil
     end
 end
 
-local function RefreshCards()
-    -- A roster slot can change occupants while its card stays visible.
-    for _, card in ipairs(cards) do SyncVisibleCard(card) end
+local function RefreshCards(rosterChanged)
+    for _, card in ipairs(cards) do SyncVisibleCard(card, rosterChanged) end
 end
 
 local function OnCardVisibilityChanged(card)
@@ -1217,7 +1231,11 @@ local function OnEvent(_, event, unitOrAddon)
             if InCombatLockdown() or movingFrame then layoutPending = true else TryLayout(FitVisibleRaid) end
         end
     elseif event == "GROUP_ROSTER_UPDATE" or event == "PLAYER_ENTERING_WORLD" then
-        if initialized then TryLayout(RefreshLayout); Safe(RefreshCards); ApplyHelpVisibility() end
+        if initialized then
+            TryLayout(RefreshLayout)
+            Safe(RefreshCards, event == "GROUP_ROSTER_UPDATE")
+            ApplyHelpVisibility()
+        end
     end
 end
 
@@ -1234,7 +1252,7 @@ local function OnTick()
         TryBindings(bindingRetry)
     end
     for card, retry in pairs(predictionRetries) do
-        if retry.due <= tickCount and not pendingPredictions[card] then Safe(RefreshHealth, card, "prediction") end
+        if retry.due <= tickCount and not pendingUpdates[card] then Safe(RefreshHealth, card, "prediction") end
     end
     if layoutPending and not movingFrame and not InCombatLockdown() then TryLayout(RefreshLayout)
     elseif raidLabelsPending then TryLayout(RefreshLayout, true) end
