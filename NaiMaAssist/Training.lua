@@ -1,6 +1,4 @@
 local _, A = ...
-local FONT = STANDARD_TEXT_FONT or "Fonts\\ARKai_T.ttf"
-local WHITE = "Interface\\Buttons\\WHITE8X8"
 local DEFAULT_TAG_COLOR = { 1, 1, .5 }
 
 function A.CreateTrainer(anchor, safe)
@@ -10,22 +8,23 @@ function A.CreateTrainer(anchor, safe)
     frame:SetClampedToScreen(true)
     frame:SetFrameStrata("DIALOG")
     frame:EnableMouse(true)
-    local background = frame:CreateTexture(nil, "BACKGROUND")
-    background:SetAllPoints()
-    background:SetColorTexture(0.035, 0.06, 0.08, 0.98)
+    A.CreateBackdrop(frame, 0.98)
     local function text(parent, size, x, y, width)
-        local label = parent:CreateFontString(nil, "OVERLAY")
-        label:SetFont(FONT, size, "OUTLINE")
+        local label = A.CreateText(parent, size)
         label:SetPoint("TOPLEFT", x, y)
-        label:SetJustifyH("LEFT")
         if width then label:SetWidth(width) end
         return label
     end
+    local function button(label, x, action)
+        return A.CreateButton(frame, 86, label, x, 12, action, safe)
+    end
+
     local heading = text(frame, 15, 12, -12)
     heading:SetText("按键练习 · 不会实际施法")
     heading:SetTextColor(0.34, 0.88, 0.76)
     local progress = text(frame, 11, 12, -37)
     local task = text(frame, 13, 12, -60, 280)
+
     local practice = CreateFrame("Button", "NaiMaAssistPracticeButton", frame)
     practice:SetSize(280, 60)
     practice:SetPoint("TOPLEFT", 12, -104)
@@ -36,7 +35,7 @@ function A.CreateTrainer(anchor, safe)
     local health = CreateFrame("StatusBar", nil, practice)
     health:SetAllPoints()
     health:EnableMouse(false)
-    health:SetStatusBarTexture(WHITE)
+    health:SetStatusBarTexture(A.WHITE)
     health:SetMinMaxValues(0, 1)
     local labels = CreateFrame("Frame", nil, practice)
     labels:SetAllPoints()
@@ -46,14 +45,7 @@ function A.CreateTrainer(anchor, safe)
     local tag = text(labels, 11, 8, -37)
     local hint = text(frame, 11, 12, -176, 280)
     local feedback = text(frame, 12, 12, -210, 280)
-    local function button(label, x, action)
-        local b = CreateFrame("Button", nil, frame, "UIPanelButtonTemplate")
-        b:SetSize(86, 24)
-        b:SetPoint("BOTTOMLEFT", x, 12)
-        b:SetText(label)
-        b:SetScript("OnClick", function() safe(action) end)
-        return b
-    end
+
     local lessons, index, passed, solved = {}, 1, false, 0
     local nextButton
     local function render()
@@ -66,7 +58,7 @@ function A.CreateTrainer(anchor, safe)
             name:SetText("练习结束")
             tag:SetText("演示血条")
             health:SetValue(1)
-            health:SetStatusBarColor(.12, .63, .43)
+            health:SetStatusBarColor(unpack(A.BASE_HEALTH_COLOR))
             hint:SetText("下一步：熟悉移动、看地面和控制蓝量。")
             feedback:SetText("可点“重来”再练一遍。")
             return
@@ -77,12 +69,13 @@ function A.CreateTrainer(anchor, safe)
         tag:SetText(lesson.tag)
         health:SetValue(lesson.health)
         if lesson.health < .35 then health:SetStatusBarColor(.85, .16, .20)
-        else health:SetStatusBarColor(.12, .63, .43) end
+        else health:SetStatusBarColor(unpack(A.BASE_HEALTH_COLOR)) end
         tag:SetTextColor(unpack(lesson.tagColor or DEFAULT_TAG_COLOR))
         hint:SetText("按键提示：" .. lesson.action.key .. "  →  " .. lesson.action.spell)
         feedback:SetText("点击上方的演示血条。")
         feedback:SetTextColor(.8, .84, .88)
     end
+
     practice:SetScript("OnClick", function(_, mouse)
         safe(function()
             if InCombatLockdown() or passed or not lessons[index] then return end
@@ -104,6 +97,7 @@ function A.CreateTrainer(anchor, safe)
         render()
     end)
     button("关闭", 206, function() frame:Hide() end)
+
     function frame:Begin(resolved)
         lessons, index, solved = A.TrainingLessons(resolved), 1, 0
         render()

@@ -1,22 +1,25 @@
 local _, ns = ...
-local public = ns.Public
+local public, Readable = ns.Public, ns.Readable
+local T = ns.totem
 local events = CreateFrame("Frame")
 local marked, ticker
-local overlays = {}
-local buttons = {}
+local overlays, buttons = {}, {}
 local indexedBar, childCount
 local area, outdoors, pve, inCombat, instanceID, encounter, cleared
 local targetRule, bossRule, encounterRule, rules
 local targetKey, bossKey, encounterKey
 local targetUnit = "target"
+local trackedUnit, trackedGUID
 local progressByKey = {}
 local completed
 local combined, included = {}, {}
-local order = { 8143, 8166, 8170, 8184, 8181, 10595, 8177 }
-local water = { [8166] = true, [8170] = true, [8184] = true }
-local air = { [10595] = true, [8177] = true }
-local resistance = { [8184] = true, [8181] = true, [10595] = true }
+local order = { T.tremor, T.poison, T.disease, T.fire, T.frost, T.nature, T.grounding }
+local water = { [T.poison] = true, [T.disease] = true, [T.fire] = true }
+local air = { [T.nature] = true, [T.grounding] = true }
+local resistance = { [T.fire] = true, [T.frost] = true, [T.nature] = true }
 local settlingUntil = 0
+local auraRescanPending = false
+local partyRetryPending
 
 local function HideMark()
     if marked then marked:Hide(); marked = nil end
@@ -60,9 +63,7 @@ local function IndexButtons()
         wipe(buttons)
         for _, button in ipairs({ bar:GetChildren() }) do
             local t = button.totem
-            if t and t.name and button.GetAttribute then
-                buttons[t.name] = button
-            end
+            if t and t.name and button.GetAttribute then buttons[t.name] = button end
         end
         indexedBar, childCount = bar, count
     end
@@ -71,7 +72,7 @@ end
 
 local function OffCooldown(id)
     local cd = C_Spell.GetSpellCooldown(id)
-    return public(cd) and cd and public(cd.isEnabled) and cd.isEnabled == true
+    return Readable(cd) and public(cd.isEnabled) and cd.isEnabled == true
         and public(cd.isActive) and cd.isActive == false
 end
 
@@ -85,7 +86,7 @@ local function Clickable(name)
     if not public(known) or not known then return end
     if C_Spell.GetSpellLossOfControlCooldownInfo then
         local control = C_Spell.GetSpellLossOfControlCooldownInfo(id)
-        if not public(control) or not control or not public(control.isActive) or control.isActive ~= false then return end
+        if not Readable(control) or not public(control.isActive) or control.isActive ~= false then return end
     end
     local usable, short = C_Spell.IsSpellUsable(id)
     if public(usable) and usable and public(short) and not short and OffCooldown(id) then return b end
@@ -96,7 +97,7 @@ local function PlayerReady()
     local dead = UnitIsDeadOrGhost("player")
     local cast, channel = UnitCastingInfo("player"), UnitChannelInfo("player")
     return public(dead) and not dead and public(cast) and cast == nil and public(channel) and channel == nil
-        and OffCooldown(61304)
+        and OffCooldown(T.gcd)
 end
 
 local function LiveEnemy(unit)
@@ -106,13 +107,7 @@ local function LiveEnemy(unit)
     return public(enemy) and enemy and public(dead) and not dead
 end
 
-local SelectRules
 local function Refresh()
-    if not encounter and not bossKey and targetKey and not LiveEnemy(targetUnit) then
-        targetRule, targetKey = nil, nil
-        SelectRules()
-        return
-    end
     local bar = IndexButtons()
     if rules and bar and bar:IsVisible() and PlayerReady() then
         for _, id in ipairs(rules) do
@@ -123,6 +118,20 @@ local function Refresh()
         end
     end
     HideMark()
+end
+
+local ReadTargets, SelectRules
+local function RefreshCurrent()
+    if partyRetryPending and (ns.RetryParty() or not ns.PartyNeedsRetry()) then SelectRules(); return end
+    if not rules then return end
+    if not encounter and trackedGUID then
+        local guid = UnitGUID(trackedUnit)
+        if not public(guid) or guid ~= trackedGUID or not LiveEnemy(trackedUnit) then
+            ReadTargets()
+            return
+        end
+    end
+    Refresh()
 end
 
 local function Context(eligibleDispel)
@@ -158,10 +167,10 @@ local function ProgressFor(key)
 end
 
 SelectRules = function()
-    local poison, disease, unsafePoison, unsafeDisease, unsafeSleep
+    local poison, disease, partyBlocked
     if pve and inCombat then
         local requireNPC = outdoors and not (encounter or bossKey or targetKey)
-        poison, disease, unsafePoison, unsafeDisease, unsafeSleep = ns.PartyDispels(requireNPC)
+        poison, disease, partyBlocked = ns.PartyDispels(requireNPC)
     end
     local base, key = Context(poison or disease)
     rules, completed = nil, nil
@@ -174,32 +183,36 @@ SelectRules = function()
         local blocked = ns.encounterBlocks[key]
         local pending = false
         local function Add(id)
-            if included[id] or (water[id] and included.water) or (air[id] and included.air) or (blocked and blocked[id]) then return end
-            if (id == 8166 and unsafePoison) or (id == 8143 and unsafeSleep) or (id == 8170 and unsafeDisease) then return end
-            if id == 8184 and (completed[8166] or completed[8170]) then return end
+            if included[id] or (water[id] and included.water) or (air[id] and included.air) then return end
+            if (blocked and blocked[id]) or (partyBlocked and partyBlocked[id]) then return end
+            if id == T.fire and (completed[T.poison] or completed[T.disease]) then return end
             included[id] = true
             if water[id] then included.water = true end
             if air[id] then included.air = true end
             combined[#combined + 1] = id
             if not completed[id] then pending = true end
         end
-        if poison then Add(8166) end
-        if disease then Add(8170) end
-        if observed[8166] then Add(8166) end
-        if observed[8170] then Add(8170) end
+        -- Active party dispels take priority over previously observed enemy casts.
+        if poison then Add(T.poison) end
+        if disease then Add(T.disease) end
+        if observed[T.poison] then Add(T.poison) end
+        if observed[T.disease] then Add(T.disease) end
         if base then for _, id in ipairs(base) do Add(id) end end
         for _, id in ipairs(order) do
-            if observed[id] and (not ns.changingSchool[key] or not resistance[id] or id == progress.lastResistance) then Add(id) end
+            if observed[id] and (not ns.changingSchool[key] or not resistance[id] or id == progress.lastResistance) then
+                Add(id)
+            end
         end
         if pending then rules = combined end
     end
-    if rules then
-        if not ticker then ticker = C_Timer.NewTicker(0.20, Refresh) end
-        Refresh()
-    else
-        if ticker then ticker:Cancel(); ticker = nil end
-        HideMark()
+    partyRetryPending = pve and inCombat and not cleared and ns.PartyNeedsRetry()
+    if rules or partyRetryPending then
+        if not ticker then ticker = C_Timer.NewTicker(0.20, RefreshCurrent) end
+    elseif ticker then
+        ticker:Cancel()
+        ticker = nil
     end
+    if rules then Refresh() else HideMark() end
 end
 
 local function CreatureRule(unit)
@@ -211,35 +224,39 @@ local function CreatureRule(unit)
         if not public(controlled) or controlled then return end
     end
     local guid = UnitGUID(unit)
-    if not public(guid) or type(guid) ~= "string" then return end
-    local id = guid:match("^Creature%-%d+%-%d+%-%d+%-%d+%-(%d+)%-")
-    id = tonumber(id)
+    if not public(guid, "string") then return end
+    local id = tonumber(guid:match("^Creature%-%d+%-%d+%-%d+%-%d+%-(%d+)%-"))
     if not id then return end
     local entry = area and area.creatures[id]
-    if type(entry) == "number" then return area.encounters[entry], entry end
+    if type(entry) == "number" then return area.encounters[entry], entry, guid end
     local specific = entry or (outdoors and ns.world[id])
     if not specific and not ns.instanceBoss[id] then specific = ns.creatureRules[id] end
-    return specific, guid
+    return specific, guid, guid
 end
 
-local function ReadTargets()
+ReadTargets = function()
     targetUnit = "target"
-    targetRule, targetKey = CreatureRule("target")
+    targetRule, targetKey, trackedGUID = CreatureRule("target")
     if pve and inCombat and not targetKey and UnitCanAssist then
         local friendly = UnitCanAssist("player", "target")
         if public(friendly) and friendly then
             targetUnit = "targettarget"
-            targetRule, targetKey = CreatureRule(targetUnit)
+            targetRule, targetKey, trackedGUID = CreatureRule(targetUnit)
         end
     end
+    trackedUnit = targetUnit
     bossRule, bossKey = nil, nil
     if pve and not outdoors then
         for i = 1, MAX_BOSS_FRAMES or 5 do
-            local candidate, key = CreatureRule("boss" .. i)
-            if candidate and type(key) == "number" then bossRule, bossKey = candidate, key; break end
-            if not bossRule then
-                if candidate then bossRule, bossKey = candidate, key
-                elseif not bossKey or (type(key) == "number" and type(bossKey) ~= "number") then bossKey = key end
+            local unit = "boss" .. i
+            local candidate, key, guid = CreatureRule(unit)
+            local mapped = type(key) == "number"
+            if candidate and mapped then
+                bossRule, bossKey, trackedUnit, trackedGUID = candidate, key, unit, guid
+                break
+            end
+            if key and not bossRule and (candidate or not bossKey or (mapped and type(bossKey) ~= "number")) then
+                bossRule, bossKey, trackedUnit, trackedGUID = candidate, key, unit, guid
             end
         end
     end
@@ -256,16 +273,28 @@ local function ReadTargets()
     SelectRules()
 end
 
+local function ClearTargets()
+    encounter, encounterRule, bossRule, targetRule = nil, nil, nil, nil
+    encounterKey, targetKey, bossKey = nil, nil, nil
+    trackedUnit, trackedGUID = nil, nil
+end
+
 local function SetCombat(active)
     if inCombat and not active and not encounter then wipe(progressByKey) end
     inCombat = active
+end
+
+local function AfterRestrictionChange()
+    auraRescanPending = false
+    if pve and inCombat and ns.ScanParty(true) then SelectRules() end
 end
 
 local function EnterArea(reset)
     local _, kind, _, _, _, _, _, map = GetInstanceInfo()
     if not public(map) then map = nil end
     if not public(kind) then kind = nil end
-    if reset or map ~= instanceID then
+    local newArea = reset or map ~= instanceID
+    if newArea then
         encounter, encounterRule, encounterKey = nil, nil, nil
         wipe(progressByKey)
         cleared, settlingUntil = false, 0
@@ -275,30 +304,34 @@ local function EnterArea(reset)
     area = (kind == "party" or kind == "raid") and ns.instances[map] or nil
     local combat = UnitAffectingCombat and UnitAffectingCombat("player")
     SetCombat(public(combat) and combat == true)
-    ns.PartyChanged()
+    ns.PartyChanged(newArea)
     if pve and inCombat then ns.ScanParty() end
     ReadTargets()
+end
+
+local function IsEncounterBoss(unit)
+    if not encounter or not UnitIsUnit then return false end
+    for i = 1, MAX_BOSS_FRAMES or 5 do
+        local same = UnitIsUnit(unit, "boss" .. i)
+        if public(same) and same then return true end
+    end
+    return false
 end
 
 local function EnemyCast(unit, spell)
     if not pve or cleared or not (inCombat or encounter) or not public(spell) then return end
     local bossUnit = type(unit) == "string" and unit:match("^boss%d+$")
-    if unit ~= targetUnit and not bossUnit then return end
+    if unit ~= "target" and unit ~= "targettarget" and not bossUnit then return end
     local options = ns.castRules[spell]
     if not options then return end
-    local _, source = CreatureRule(unit)
+    local _, source, guid = CreatureRule(unit)
     if not source then return end
+    -- A tank's new target can begin a cast before UNIT_TARGET is dispatched.
+    if not encounter and (unit ~= trackedUnit or guid ~= trackedGUID) then ReadTargets() end
+    if unit ~= targetUnit and not bossUnit then return end
     local _, key = Context()
     if not key then return end
-    if source ~= key and not (encounter and bossUnit) then
-        if not encounter or not UnitIsUnit then return end
-        local matched = false
-        for i = 1, MAX_BOSS_FRAMES or 5 do
-            local same = UnitIsUnit(unit, "boss" .. i)
-            if public(same) and same then matched = true; break end
-        end
-        if not matched then return end
-    end
+    if source ~= key and not (encounter and bossUnit) and not IsEncounterBoss(unit) then return end
     local progress = ProgressFor(key)
     for _, id in ipairs(options) do
         if resistance[id] then progress.lastResistance = id end
@@ -307,42 +340,63 @@ local function EnemyCast(unit, spell)
     SelectRules()
 end
 
-events:RegisterEvent("PLAYER_LOGIN")
-events:SetScript("OnEvent", function(self, event, ...)
-    local first = ...
-    if event == "PLAYER_LOGIN" then
+local LOGIN_EVENTS = {
+    "PLAYER_ENTERING_WORLD", "PLAYER_LEAVING_WORLD", "ZONE_CHANGED_NEW_AREA", "PLAYER_TARGET_CHANGED",
+    "INSTANCE_ENCOUNTER_ENGAGE_UNIT", "ENCOUNTER_START", "ENCOUNTER_END",
+    "PLAYER_REGEN_ENABLED", "PLAYER_REGEN_DISABLED", "SPELLS_CHANGED", "PLAYER_DEAD", "PLAYER_ALIVE",
+    "SPELL_UPDATE_COOLDOWN", "SPELL_UPDATE_USABLE", "GROUP_ROSTER_UPDATE", "UNIT_AURA", "ADDON_RESTRICTION_STATE_CHANGED",
+    "UNIT_SPELLCAST_START", "UNIT_SPELLCAST_CHANNEL_START", "UNIT_SPELLCAST_SUCCEEDED",
+}
+
+local function OnCombatOrRoster(combatState)
+    if combatState ~= nil then SetCombat(combatState) end
+    ns.PartyChanged(combatState ~= nil)
+    if pve and inCombat then ns.ScanParty() end
+    ReadTargets()
+end
+
+local function OnCastStart(unit, _, spell)
+    if not public(unit) then return end
+    if unit == "player" then HideMark() else EnemyCast(unit, spell) end
+end
+
+local handlers = {
+    PLAYER_LOGIN = function()
         if select(2, UnitClass("player")) ~= "SHAMAN" then return end
-        for _, name in ipairs({
-            "PLAYER_ENTERING_WORLD", "PLAYER_LEAVING_WORLD", "ZONE_CHANGED_NEW_AREA", "PLAYER_TARGET_CHANGED",
-            "INSTANCE_ENCOUNTER_ENGAGE_UNIT", "ENCOUNTER_START", "ENCOUNTER_END",
-            "PLAYER_REGEN_ENABLED", "PLAYER_REGEN_DISABLED", "SPELLS_CHANGED", "PLAYER_DEAD", "PLAYER_ALIVE",
-            "SPELL_UPDATE_COOLDOWN", "SPELL_UPDATE_USABLE", "GROUP_ROSTER_UPDATE", "UNIT_AURA",
-            "UNIT_SPELLCAST_START", "UNIT_SPELLCAST_CHANNEL_START", "UNIT_SPELLCAST_SUCCEEDED",
-        }) do self:RegisterEvent(name) end
-        self:RegisterUnitEvent("UNIT_FLAGS", "target", "targettarget")
-        self:RegisterUnitEvent("UNIT_TARGET", "target")
-    elseif event == "PLAYER_LEAVING_WORLD" then
-        area, outdoors, encounter, encounterRule, targetRule, bossRule = nil, false, nil, nil, nil, nil
-        pve, inCombat = false, false
-        encounterKey, targetKey, bossKey = nil, nil, nil
+        for _, name in ipairs(LOGIN_EVENTS) do events:RegisterEvent(name) end
+        events:RegisterUnitEvent("UNIT_FLAGS", "target", "targettarget")
+        events:RegisterUnitEvent("UNIT_TARGET", "target")
+    end,
+    PLAYER_LEAVING_WORLD = function()
+        area, outdoors, pve, inCombat = nil, false, false, false
+        ClearTargets()
         wipe(progressByKey)
         SelectRules()
-    elseif event == "PLAYER_ENTERING_WORLD" or event == "ZONE_CHANGED_NEW_AREA" then
-        EnterArea(event == "PLAYER_ENTERING_WORLD")
-    elseif event == "PLAYER_TARGET_CHANGED" or event == "INSTANCE_ENCOUNTER_ENGAGE_UNIT" then
-        ReadTargets()
-    elseif event == "UNIT_TARGET" then
+    end,
+    PLAYER_ENTERING_WORLD = function() EnterArea(true) end,
+    ZONE_CHANGED_NEW_AREA = function() EnterArea(false) end,
+    PLAYER_TARGET_CHANGED = ReadTargets,
+    INSTANCE_ENCOUNTER_ENGAGE_UNIT = ReadTargets,
+    UNIT_TARGET = function()
         if pve and inCombat and targetUnit == "targettarget" then ReadTargets() end
-    elseif event == "PLAYER_REGEN_ENABLED" or event == "PLAYER_REGEN_DISABLED" or event == "GROUP_ROSTER_UPDATE" then
-        if event ~= "GROUP_ROSTER_UPDATE" then SetCombat(event == "PLAYER_REGEN_DISABLED") end
-        ns.PartyChanged()
-        if pve and inCombat then ns.ScanParty() end
-        ReadTargets()
-    elseif event == "UNIT_AURA" then
-        if pve and inCombat and ns.ReadPartyAura(first, select(2, ...)) then SelectRules() end
-    elseif event == "UNIT_FLAGS" then
+    end,
+    PLAYER_REGEN_DISABLED = function() OnCombatOrRoster(true) end,
+    PLAYER_REGEN_ENABLED = function() OnCombatOrRoster(false) end,
+    GROUP_ROSTER_UPDATE = function() OnCombatOrRoster(nil) end,
+    UNIT_AURA = function(unit, update)
+        if pve and inCombat and ns.ReadPartyAura(unit, update) then SelectRules() end
+    end,
+    ADDON_RESTRICTION_STATE_CHANGED = function()
+        -- Activation is announced before the client enforces the new restriction.
+        if pve and not auraRescanPending then
+            auraRescanPending = true
+            C_Timer.After(0, AfterRestrictionChange)
+        end
+    end,
+    UNIT_FLAGS = function()
         if targetKey and not LiveEnemy(targetUnit) then ReadTargets() end
-    elseif event == "ENCOUNTER_START" then
+    end,
+    ENCOUNTER_START = function(first)
         encounter = public(first) and first or -1
         encounterKey = encounter
         -- The pre-pull boss may already have become unreadable when the encounter starts.
@@ -352,10 +406,11 @@ events:SetScript("OnEvent", function(self, event, ...)
         end
         encounterRule = area and area.encounters[encounterKey]
         ReadTargets()
-    elseif event == "ENCOUNTER_END" then
-        local success = select(5, ...)
+    end,
+    ENCOUNTER_END = function(first, _, _, _, success)
         if encounter and encounter ~= -1 and public(first) and first and first ~= encounter then return end
-        if area and area.finalEncounter and public(first) and area.finalEncounter == first
+        local ended = public(first) and first or encounterKey
+        if area and area.finalEncounter and ended and area.finalEncounter == ended
             and public(success) and success == 1 then cleared = true end
         if inCombat then
             if encounter then progressByKey[encounter] = nil end
@@ -363,29 +418,34 @@ events:SetScript("OnEvent", function(self, event, ...)
         else
             wipe(progressByKey)
         end
-        encounter, encounterRule, bossRule, targetRule = nil, nil, nil, nil
-        encounterKey, targetKey, bossKey = nil, nil, nil
-        ns.PartyChanged()
+        ClearTargets()
+        if pve and inCombat and not cleared then ns.ScanParty() end
         SelectRules()
-    elseif event:match("^UNIT_SPELLCAST") and not public(first) then
-        return
-    elseif event:match("^UNIT_SPELLCAST") and first ~= "player" then
-        EnemyCast(first, select(3, ...))
-    elseif event == "UNIT_SPELLCAST_SUCCEEDED" then
-        local spell = select(3, ...)
-        settlingUntil = GetTime() + 0.65
-        if public(spell) and spell == 36936 then -- Totemic Recall
+    end,
+    UNIT_SPELLCAST_START = OnCastStart,
+    UNIT_SPELLCAST_CHANNEL_START = OnCastStart,
+    UNIT_SPELLCAST_SUCCEEDED = function(unit, _, spell)
+        if not public(unit) then return end
+        if unit ~= "player" then EnemyCast(unit, spell); return end
+        local recall = public(spell) and spell == T.recall
+        if recall then
             for _, progress in pairs(progressByKey) do wipe(progress.completed) end
+        end
+        if recall or ns.RecordCast(spell, rules, completed) then
+            settlingUntil = GetTime() + 0.65
             SelectRules()
-        elseif ns.RecordCast(spell, rules, completed) then SelectRules() end
-        HideMark()
-    elseif event == "UNIT_SPELLCAST_START" or event == "UNIT_SPELLCAST_CHANNEL_START" then
-        HideMark()
-    elseif event == "SPELLS_CHANGED" then
+        elseif rules then RefreshCurrent() end
+    end,
+    SPELLS_CHANGED = function()
         childCount = nil
         IndexButtons()
-        if rules then Refresh() end
-    elseif rules then
-        Refresh()
-    end
+        if rules then RefreshCurrent() end
+    end,
+}
+
+events:RegisterEvent("PLAYER_LOGIN")
+events:SetScript("OnEvent", function(_, event, ...)
+    local handler = handlers[event]
+    if handler then handler(...)
+    elseif rules then RefreshCurrent() end
 end)

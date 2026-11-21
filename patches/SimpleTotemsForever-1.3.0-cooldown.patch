@@ -1,0 +1,100 @@
+--- a/SimpleTotemsForever/Bar.lua
++++ b/SimpleTotemsForever/Bar.lua
+@@ -851,51 +851,50 @@
+ -- Cooldowns, mana, timers
+ ------------------------------------------------------------------------
+ local GCD_SPELL = 61304 -- the global cooldown itself
+-local ownGcd -- { start, dur } when the client tells us nothing
+-
+--- Puts the spell's own cooldown on the swipe. Returns true when it did.
+-local function ApplyCooldown(cd, id)
++
++local function Public(value)
++	return not (issecretvalue and issecretvalue(value))
++end
++
++local function ActiveCooldown(id)
+ 	local ok, info = pcall(C_Spell.GetSpellCooldown, id)
+-	if ok and info and Readable(info.startTime) and Readable(info.duration) then
+-		if info.duration > 0 then
+-			cd:SetCooldown(info.startTime, info.duration)
+-			return true
+-		end
+-		return false
+-	end
+-	-- numbers hidden (combat): hand the client's own duration to the swipe
+-	if C_Spell.GetSpellCooldownDuration and cd.SetCooldownFromDurationObject then
+-		local ok2, d = pcall(C_Spell.GetSpellCooldownDuration, id)
+-		if ok2 and d and pcall(cd.SetCooldownFromDurationObject, cd, d) then return true end
+-	end
+-	if ok and info and pcall(cd.SetCooldown, cd, info.startTime, info.duration) then return true end
+-	return false
+-end
+-
+-local function GlobalCooldown()
+-	local ok, info = pcall(C_Spell.GetSpellCooldown, GCD_SPELL)
+-	if ok and info and Readable(info.startTime) and Readable(info.duration) then
+-		if info.duration > 0 then return info.startTime, info.duration end
+-		return
+-	end
+-	if ownGcd and ownGcd[1] + ownGcd[2] > GetTime() then return ownGcd[1], ownGcd[2] end
+-end
+-
+-function ns.NoteCast()
+-	-- only used when the client hides the global cooldown
+-	ownGcd = { GetTime(), 1.5 }
++	if ok and Public(info) and type(info) == "table" and (not canaccesstable or canaccesstable(info)) then
++		if (Public(info.isActive) and info.isActive == false) or (Public(info.isEnabled) and info.isEnabled == false) then return end
++		local start, length = info.startTime, info.duration
++		if Public(start) and Public(length) and type(start) == "number" and type(length) == "number" then
++			if start <= 0 or length <= 0 then return end
++			if Public(info.modRate) then return info end
++		elseif not Public(info.isActive) or info.isActive ~= true then
++			info = nil
++		end
++	else
++		info = nil
++	end
++	-- The client can pass the actual timing to its widget even when Lua cannot read it.
++	if C_Spell.GetSpellCooldownDuration then
++		local gotDuration, duration = pcall(C_Spell.GetSpellCooldownDuration, id)
++		if gotDuration and Public(duration) and duration then return info, duration end
++	end
++	return info
++end
++
++local function ApplyCooldown(cd, info, duration)
++	if duration and cd.SetCooldownFromDurationObject and pcall(cd.SetCooldownFromDurationObject, cd, duration) then return true end
++	if not info then return false end
++	local start, length = info.startTime, info.duration
++	if (Public(start) and type(start) ~= "number") or (Public(length) and type(length) ~= "number") then return false end
++	local rate = info.modRate
++	if Public(rate) and type(rate) ~= "number" then rate = 1 end
++	return pcall(cd.SetCooldown, cd, start, length, rate)
+ end
+ 
+ function ns.UpdateCooldowns()
+ 	if not (C_Spell and C_Spell.GetSpellCooldown) then return end
+-	local gs, gd = GlobalCooldown()
++	local gcd, gcdDuration = ActiveCooldown(GCD_SPELL)
+ 	for _, b in pairs(buttons) do
+-		if b:IsShown() and not ApplyCooldown(b.cooldown, b.totem.id) then
+-			if gs then
+-				b.cooldown:SetCooldown(gs, gd)
+-			else
+-				b.cooldown:SetCooldown(0, 0)
+-			end
++		if b:IsShown() and not ApplyCooldown(b.cooldown, ActiveCooldown(b.totem.id))
++			and not ApplyCooldown(b.cooldown, gcd, gcdDuration) then
++			b.cooldown:SetCooldown(0, 0)
+ 		end
+ 	end
+ end
+@@ -1704,7 +1703,6 @@
+ 	elseif event == "UNIT_SPELLCAST_SUCCEEDED" then
+ 		local unit, _, spellID = ...
+ 		if unit == "player" then
+-			ns.NoteCast()
+ 			OnCast(spellID)
+ 			ns.ReminderOnCast(spellID)
+ 			QueueCooldowns()

@@ -9,4 +9,6 @@
 ## IconTexture: Interface\Icons\Spell_Nature_HealingWaveGreater
 Model.lua
 Training.lua
+Cards.lua
+Layout.lua
 Core.lua

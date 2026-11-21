@@ -24,6 +24,9 @@ local function event(name, ...)
 end
 local function advance(time)
     s.now = s.now + (time or .25)
+    local deferred = s.deferred
+    s.deferred = {}
+    for _, callback in ipairs(deferred) do callback() end
     for _, ticker in ipairs(s.timers) do if not ticker.cancelled then ticker.callback() end end
 end
 local function lights(expected)
@@ -103,9 +106,20 @@ local function combat(on)
     s.combat = on
     event(on and "PLAYER_REGEN_DISABLED" or "PLAYER_REGEN_ENABLED")
 end
+C_Secrets = {
+    ShouldAurasBeSecret = function() return s.secretAuras or false end,
+    ShouldUnitAuraIndexBeSecret = function(unit, i, filter)
+        eq(filter, "HARMFUL")
+        return s.secretIndex[unit] == i
+    end,
+}
 C_UnitAuras = { GetAuraDataByIndex = function(unit, i, filter)
     eq(filter, "HARMFUL")
     s.auraReads[unit] = (s.auraReads[unit] or 0) + 1
+    if s.secretAuras or s.secretIndex[unit] == i or s.deniedIndex[unit] == i then
+        s.rejectedReads = s.rejectedReads + 1
+        error("GetAuraDataByIndex(): Auras cannot be accessed when secret while tainted by 'TotemAdvisorForever'")
+    end
     return (s.auras[unit] or {})[i]
 end }
 function UnitCastingInfo() return s.cast end
@@ -130,6 +144,10 @@ C_Timer = { NewTicker = function(_, callback)
     s.timers[#s.timers + 1] = ticker
     return ticker
 end }
+C_Timer.After = function(delay, callback)
+    eq(delay, 0)
+    s.deferred[#s.deferred + 1] = callback
+end
 
 local function newButton(id, slot)
     -- No mutation, input or secure-action methods are exposed to the companion.
@@ -145,7 +163,8 @@ end
 local function setup(class)
     s = { now = 50, kind = "none", map = 1, class = class or "SHAMAN", units = { player = {} },
         native = { { false }, { false }, { false }, { false } }, slotReads = 0,
-        actions = {}, legacyActions = {}, presetBar = 10, timers = {}, hidden = {},
+        actions = {}, legacyActions = {}, presetBar = 10, timers = {}, deferred = {}, hidden = {},
+        secretIndex = {}, deniedIndex = {}, rejectedReads = 0,
         cooldown = {}, short = {}, unusable = {}, unlearned = {}, redirect = {}, children = {}, auras = {}, auraReads = {} }
     frames, driver, ns = {}, nil, {}
     bar = { GetNumChildren = function() return #s.children end, GetChildren = function() return unpack(s.children) end,
@@ -320,6 +339,28 @@ test("readiness follows actual rank, mana, cooldown, cast and life state", funct
     s.mounted = false; s.control = 10538; advance(); lights(nil); s.control = nil
     s.mounted = false; advance(); lights(8184)
 end)
+test("unrelated successful spells do not blink a ready recommendation", function()
+    target(4697); combat(true); lights(8166)
+    for i = 1, 100 do
+        cast(6603); lights(8166)
+        advance(.2); lights(8166)
+    end
+    s.cooldown[61304] = true; cast(331); lights(nil)
+    s.cooldown[61304] = false; event("SPELL_UPDATE_COOLDOWN"); lights(8166)
+    s.cast = "Heal"; event("UNIT_SPELLCAST_START", "player"); advance(.2); lights(nil)
+    s.cast = nil; cast(331); lights(8166)
+    cast(8166); advance(1); lights(nil)
+end)
+test("pre-pull boss and tank-target recommendations follow the live unit between notifications", function()
+    zone("party", 129); target(60); creature("boss2", 7358)
+    event("INSTANCE_ENCOUNTER_ENGAGE_UNIT"); lights(8181)
+    creature("boss2", 7356); advance(.2); lights(8170)
+    s.units.boss2.dead = true; advance(.2); lights(nil)
+    for _, timer in ipairs(s.timers) do check(timer.cancelled, "idle boss ticker") end
+    s.units.target = { friendly = true }; creature("targettarget", 7358); combat(true); lights(8181)
+    creature("targettarget", 7356); advance(.2); lights(8170)
+    s.units.targettarget.guid = hidden; advance(.2); lights(nil)
+end)
 test("only an explicit recall restarts completed recommendations on this target", function()
     target(4378); s.native[3] = { hidden }; event("PLAYER_TOTEM_UPDATE", 3); lights(8166)
     cast(hidden); advance(1); lights(8166)
@@ -478,6 +519,25 @@ test("a healer can follow the tank's changing target outdoors", function()
     event("UNIT_SPELLCAST_START", "targettarget", nil, 12737); lights(8181)
     s.units.targettarget.dead = true; advance(); lights(nil)
 end)
+test("the first fear on the tank's new target is credited before UNIT_TARGET arrives", function()
+    s.units.target = { friendly = true }
+    creature("targettarget", 60); combat(true); lights(nil)
+    creature("targettarget", 999994)
+    event("UNIT_SPELLCAST_START", "targettarget", nil, 5782); lights(8143)
+    event("UNIT_TARGET", "target"); lights(8143)
+    cast(8143); advance(1); lights(nil)
+    creature("targettarget", 60); event("UNIT_TARGET", "target"); lights(nil)
+    creature("targettarget", 999994); event("UNIT_TARGET", "target"); lights(nil)
+end)
+test("an early target cast cannot add a trash recommendation to a boss fight", function()
+    zone("party", 3001); s.units.target = { friendly = true }
+    creature("targettarget", 262127); combat(true); event("ENCOUNTER_START", 3507)
+    creature("targettarget", 999994)
+    event("UNIT_SPELLCAST_START", "targettarget", nil, 5782); lights(nil)
+    event("UNIT_TARGET", "target"); lights(nil)
+    creature("boss1", 262127)
+    event("UNIT_SPELLCAST_START", "boss1", nil, 12737); lights(8181)
+end)
 test("poison on the party takes priority and does not immediately replace a successful cleanse", function()
     boss(3065, 261316, 3495); s.units.party1 = {}; combat(true); lights(8184)
     s.auras.party1 = { { spellId = 3358, dispelName = "Poison" } }
@@ -525,6 +585,315 @@ test("Huhuran and Grobbulus suppress unsafe dispels even with other harmful effe
     s.auras.party1 = { { spellId = 3427, dispelName = "Disease" } }
     boss(533, 15931, 1111); lights(10595)
     event("UNIT_SPELLCAST_START", "target", nil, 3427); lights(10595)
+end)
+test("1,026 restricted aura updates and a group scan never call the protected getter", function()
+    zone("party", 43); target(60); s.units.party1 = {}; combat(true)
+    s.auras.party1 = { { spellId = 3358, dispelName = "Poison" } }
+    event("UNIT_AURA", "party1"); lights(8166)
+    local playerReads, partyReads = s.auraReads.player, s.auraReads.party1
+    s.secretAuras = true
+    for i = 1, 1026 do event("UNIT_AURA", i % 2 == 0 and "party1" or "player") end
+    lights(nil)
+    event("GROUP_ROSTER_UPDATE")
+    event("PLAYER_ENTERING_WORLD")
+    eq(s.auraReads.player, playerReads); eq(s.auraReads.party1, partyReads); eq(s.rejectedReads, 0)
+    target(3669); lights(8143)
+    boss(531, 15509, 714); lights(10595); eq(s.rejectedReads, 0)
+end)
+test("restriction changes drop stale marks and rescan the subgroup after access returns", function()
+    zone("party", 43); target(60); s.units.party1 = {}
+    s.auras.party1 = { { spellId = 3358, dispelName = "Poison" } }; combat(true); lights(8166)
+    local reads = s.auraReads.party1
+    -- The client announces activation before it enforces the restriction.
+    event("ADDON_RESTRICTION_STATE_CHANGED"); event("ADDON_RESTRICTION_STATE_CHANGED")
+    s.secretAuras = true; advance(); lights(nil); eq(s.auraReads.party1, reads)
+    s.auras.party1 = { { spellId = 3427, dispelName = "Disease" } }
+    s.secretAuras = false
+    event("ADDON_RESTRICTION_STATE_CHANGED"); event("ADDON_RESTRICTION_STATE_CHANGED")
+    advance(); lights(8170); eq(s.auraReads.party1, reads + 2); eq(s.rejectedReads, 0)
+end)
+test("a secret or denied index discards partial readings and a denied getter is not retried on every aura", function()
+    zone("party", 43); target(60); s.units.party1 = {}
+    s.auras.party1 = { { spellId = 3358, dispelName = "Poison" } }; combat(true); lights(8166)
+    s.secretIndex.party1 = 2
+    event("UNIT_AURA", "party1"); lights(nil); eq(s.rejectedReads, 0)
+    s.secretIndex.party1, s.deniedIndex.party1 = nil, 2
+    for i = 1, 100 do event("UNIT_AURA", "party1") end
+    lights(nil); eq(s.rejectedReads, 1)
+    s.deniedIndex.party1 = nil
+    event("ADDON_RESTRICTION_STATE_CHANGED"); advance(); lights(8166)
+end)
+test("an incomplete aura read preserves a known dispel exception until a complete scan", function()
+    zone("party", 43); target(60); s.units.party1, s.units.party2 = {}, {}
+    s.auras.party1 = { { spellId = 3358, dispelName = "Poison" } }
+    s.auras.party2 = { { spellId = 26180, dispelName = "Poison" } }
+    combat(true); lights(nil)
+    s.secretIndex.party2 = 1
+    s.auras.party2 = {}; event("UNIT_AURA", "party2"); lights(nil)
+    s.secretIndex.party2 = nil
+    event("UNIT_AURA", "party2"); lights(8166); eq(s.rejectedReads, 0)
+end)
+test("roster notifications keep the same member's dispel exception and forget departed members", function()
+    zone("raid", 533); target(60)
+    s.raid = { 1, 1, 1 }
+    s.units.raid2, s.units.raid3 = { guid = "Player-A" }, { guid = "Player-B" }
+    s.auras.raid2 = { { spellId = 3358, dispelName = "Poison" } }
+    s.auras.raid3 = { { spellId = 26180, dispelName = "Poison" } }
+    combat(true); lights(nil)
+    s.secretIndex.raid3 = 1
+    event("GROUP_ROSTER_UPDATE"); lights(nil)
+    s.units.raid2, s.units.raid3 = s.units.raid3, s.units.raid2
+    s.auras.raid2, s.auras.raid3 = s.auras.raid3, s.auras.raid2
+    s.secretIndex.raid2, s.secretIndex.raid3 = 1, nil
+    event("GROUP_ROSTER_UPDATE"); lights(nil)
+    s.units.raid2 = { guid = "Player-C" }; s.auras.raid2 = {}
+    event("GROUP_ROSTER_UPDATE"); lights(8166)
+    s.deniedIndex.raid3 = 1
+    event("UNIT_AURA", "raid3"); lights(nil)
+    for i = 1, 30 do event("GROUP_ROSTER_UPDATE") end
+    eq(s.rejectedReads, 1)
+    s.deniedIndex.raid3 = nil; event("ADDON_RESTRICTION_STATE_CHANGED"); advance(); lights(8166)
+end)
+test("an incomplete raid roster preserves the Hakkar veto and recovers without another roster event", function()
+    zone("raid", 309); s.units.target = { friendly = true }; s.raid = { 1, 1, 2 }
+    s.units.raid2, s.units.raid3 = { guid = "Player-A" }, { guid = "Player-B" }
+    s.auras.player = { { spellId = 3358, dispelName = "Poison" } }
+    s.auras.raid2 = { { spellId = 24321, dispelName = "Poison" } }
+    combat(true); lights(nil)
+    for _, row in ipairs({ 1, 2 }) do
+        s.raid[row] = hidden; event("GROUP_ROSTER_UPDATE"); lights(nil)
+        for i = 1, 3 do advance(.25); lights(nil) end
+        s.raid[row] = 1
+        s.secretIndex.raid2 = 1
+        event("UNIT_AURA", "raid2", { isFullUpdate = true }); advance(1); lights(nil)
+        s.secretIndex.raid2 = nil; event("UNIT_AURA", "raid2"); lights(nil)
+    end
+    s.raid[1] = nil; event("GROUP_ROSTER_UPDATE"); lights(nil)
+    s.raid[1] = 2
+    advance(1); lights(8166)
+    eq(s.rejectedReads, 0)
+    s.auras.player = {}; event("UNIT_AURA", "player"); lights(nil)
+    for _, timer in ipairs(s.timers) do check(timer.cancelled, "an idle roster retry is still running") end
+end)
+test("a new occupant's first harmful aura belongs to that member before a roster notification", function()
+    zone("raid", 309); s.raid = { 1, 1 }; s.units.raid2 = { guid = "Player-A" }
+    s.auras.player = { { spellId = 3358, dispelName = "Poison" } }
+    combat(true); lights(8166)
+    s.units.raid2 = { guid = "Player-B" }
+    s.auras.raid2 = { { spellId = 24321, dispelName = "Poison" } }
+    event("UNIT_AURA", "raid2"); lights(nil)
+    s.secretIndex.raid2 = 1; event("GROUP_ROSTER_UPDATE"); lights(nil)
+    s.units.raid2.guid = hidden; event("GROUP_ROSTER_UPDATE"); lights(nil)
+    s.units.raid2.guid = "Player-B"; event("GROUP_ROSTER_UPDATE"); lights(nil)
+    s.units.raid2 = { guid = "Player-C" }; s.auras.raid2 = {}
+    event("GROUP_ROSTER_UPDATE"); lights(8166); eq(s.rejectedReads, 0)
+end)
+test("a danger seen before a new occupant is named persists until a public scan confirms removal", function()
+    zone("raid", 309); s.raid = { 1, 1 }; s.units.raid2 = { guid = "Player-A" }
+    s.auras.player = { { spellId = 3358, dispelName = "Poison" } }; combat(true); lights(8166)
+    s.units.raid2.guid = hidden
+    s.auras.raid2 = { { spellId = 24321, dispelName = "Poison" } }
+    event("UNIT_AURA", "raid2"); lights(nil)
+    s.units.raid2.guid = "Player-B"; s.secretIndex.raid2 = 1
+    event("GROUP_ROSTER_UPDATE"); lights(nil)
+    s.secretIndex.raid2 = nil; s.auras.raid2 = {}; event("UNIT_AURA", "raid2"); lights(8166)
+end)
+test("a public exception arriving during a partial roster follows its occupant to another raid slot", function()
+    zone("raid", 309); s.raid = { 1, 1, 1 }
+    s.units.raid2, s.units.raid3 = { guid = "Player-A" }, { guid = "Player-C" }
+    s.auras.player = { { spellId = 3358, dispelName = "Poison" } }
+    combat(true); lights(8166)
+    s.units.raid2 = { guid = "Player-B" }; s.raid[1] = hidden
+    s.auras.raid2 = { { spellId = 24321, dispelName = "Poison" } }
+    event("UNIT_AURA", "raid2"); lights(nil)
+    s.units.raid2, s.units.raid3 = s.units.raid3, s.units.raid2
+    s.auras.raid2, s.auras.raid3 = {}, s.auras.raid2
+    s.secretIndex.raid3 = 1; s.raid[1] = 1
+    advance(1); lights(nil); check(not ns.PartyNeedsRetry(), "roster did not settle")
+    s.raid[3] = 2; event("GROUP_ROSTER_UPDATE"); lights(8166)
+    eq(s.rejectedReads, 0)
+end)
+test("provisional members keep vetoes and retry state across slot overwrites and moves while roster is pending", function()
+    -- Failure mode 1: displaced provisional slot is overwritten before roster settles while occupant moves to a secret slot.
+    zone("raid", 309); s.raid = { 1, 1, 1 }
+    s.units.raid2, s.units.raid3 = { guid = "Player-A" }, { guid = "Player-C" }
+    s.auras.player = { { spellId = 3358, dispelName = "Poison" } }
+    combat(true); lights(8166)
+    s.raid[1] = hidden
+    s.units.raid2 = { guid = "Player-B" }
+    s.auras.raid2 = { { spellId = 24321, dispelName = "Poison" } }
+    event("UNIT_AURA", "raid2"); lights(nil)
+    s.units.raid2, s.auras.raid2 = { guid = "Player-D" }, {}
+    s.units.raid3, s.auras.raid3 = { guid = "Player-B" }, { { spellId = 24321, dispelName = "Poison" } }
+    s.secretIndex.raid3 = 1
+    event("UNIT_AURA", "raid2"); lights(nil)
+    s.raid[1] = 1
+    advance(1); lights(nil); check(not ns.PartyNeedsRetry(), "roster did not settle")
+    s.raid[3] = 2; event("GROUP_ROSTER_UPDATE"); lights(8166); eq(s.rejectedReads, 0)
+
+    -- Failure mode 2: destination UNIT_AURA arrives for the same GUID while roster is still pending (both directions).
+    for _, move in ipairs({ { "raid2", "raid3", 3 }, { "raid3", "raid2", 2 } }) do
+        local from, to, toIndex = move[1], move[2], move[3]
+        setup()
+        zone("raid", 309); s.raid = { 1, 1, 1 }
+        s.units.raid2, s.units.raid3 = { guid = "Player-A" }, { guid = "Player-C" }
+        s.auras.player = { { spellId = 3358, dispelName = "Poison" } }
+        combat(true); lights(8166)
+        s.raid[1] = hidden
+        s.units[from] = { guid = "Player-B" }
+        s.auras[from] = { { spellId = 26180, dispelName = "Poison" } }
+        event("UNIT_AURA", from); lights(nil)
+        s.units[to], s.auras[to], s.secretIndex[to] = { guid = "Player-B" }, s.auras[from], 1
+        s.units[from], s.auras[from] = { guid = "Player-D" }, {}
+        event("UNIT_AURA", to); lights(nil)
+        s.raid[1] = 1
+        advance(1); lights(nil); check(not ns.PartyNeedsRetry(), "roster did not settle")
+        s.raid[toIndex] = 2; event("GROUP_ROSTER_UPDATE"); lights(8166); eq(s.rejectedReads, 0)
+    end
+
+    -- Anonymous provisional slot veto transfers when named and survives displacement to another secret slot.
+    setup()
+    zone("raid", 309); s.raid = { 1, 1, 1 }
+    s.units.raid2, s.units.raid3 = { guid = "Player-A" }, { guid = "Player-C" }
+    s.auras.player = { { spellId = 3358, dispelName = "Poison" } }
+    combat(true); lights(8166)
+    s.raid[1] = hidden
+    s.units.raid2 = { guid = hidden }
+    s.auras.raid2 = { { spellId = 24321, dispelName = "Poison" } }
+    event("UNIT_AURA", "raid2"); lights(nil)
+    s.units.raid2.guid = "Player-B"; s.secretIndex.raid2 = 1
+    event("UNIT_AURA", "raid2"); lights(nil)
+    s.units.raid2, s.auras.raid2, s.secretIndex.raid2 = { guid = "Player-D" }, {}, nil
+    s.units.raid3, s.auras.raid3, s.secretIndex.raid3 = { guid = "Player-B" }, { { spellId = 24321, dispelName = "Poison" } }, 1
+    event("UNIT_AURA", "raid2"); event("UNIT_AURA", "raid3")
+    s.raid[1] = 1
+    advance(1); lights(nil); check(not ns.PartyNeedsRetry(), "roster did not settle")
+    s.raid[3] = 2; event("GROUP_ROSTER_UPDATE"); lights(8166); eq(s.rejectedReads, 0)
+
+    -- Retry state on a provisional member survives slot overwrite and move before roster settles.
+    setup()
+    zone("raid", 309); s.raid = { 1, 1, 1 }
+    s.units.raid2, s.units.raid3 = { guid = "Player-A" }, { guid = "Player-C" }
+    combat(true)
+    s.raid[1] = hidden
+    s.units.raid2 = { guid = "Player-B" }; s.deniedIndex.raid2 = 1
+    event("UNIT_AURA", "raid2"); eq(s.rejectedReads, 1)
+    s.units.raid2, s.deniedIndex.raid2 = { guid = "Player-D" }, nil
+    s.units.raid3, s.deniedIndex.raid3 = { guid = "Player-B" }, 1
+    event("UNIT_AURA", "raid2")
+    event("UNIT_AURA", "raid3"); eq(s.rejectedReads, 1)
+    s.raid[1] = 1
+    advance(1); eq(s.rejectedReads, 1); check(not ns.PartyNeedsRetry(), "roster did not settle")
+    s.deniedIndex.raid3 = nil; s.auras.raid3 = { { spellId = 3427, dispelName = "Disease" } }
+    event("UNIT_AURA", "raid3", { isFullUpdate = true }); lights(8170); eq(s.rejectedReads, 1)
+end)
+test("an unrelated unreadable raid row leaves a confirmed five-player subgroup operational", function()
+    zone("raid", 309); s.raid = { 1, hidden, 1, 1, 1, 1 }
+    s.units.raid2 = { guid = "Outside" }
+    s.auras.raid2 = { { spellId = 24321, dispelName = "Poison" } }
+    s.auras.player = { { spellId = 3358, dispelName = "Poison" } }
+    combat(true); lights(8166); eq(s.auraReads.raid2, nil)
+    check(not ns.PartyNeedsRetry(), "resolving other subgroups is unnecessary")
+end)
+test("an incomplete raid roster keeps resistance advice and releases Tremor when membership is known", function()
+    zone("raid", 409); s.raid = { 1, hidden }; target(11982)
+    combat(true); lights(8184)
+    s.raid[2] = 2; advance(1); lights(8143)
+end)
+test("a denied unit recovers on a public full update without retrying every aura notification", function()
+    zone("party", 43); s.units.party1 = { guid = "Player-A" }; combat(true)
+    s.deniedIndex.party1 = 1; event("UNIT_AURA", "party1"); lights(nil); eq(s.rejectedReads, 1)
+    for i = 1, 100 do event("UNIT_AURA", "party1") end
+    eq(s.rejectedReads, 1)
+    s.deniedIndex.party1 = nil
+    s.auras.party1 = { { spellId = 3427, dispelName = "Disease" } }
+    event("UNIT_AURA", "party1", { isFullUpdate = true }); lights(8170)
+end)
+test("bursts of denied full updates have a bounded retry and recover from the last pending update", function()
+    zone("party", 43); s.units.party1 = { guid = "Player-A" }; combat(true)
+    s.deniedIndex.party1 = 1; event("UNIT_AURA", "party1")
+    local full = { isFullUpdate = true }
+    for i = 1, 1026 do event("UNIT_AURA", "party1", full) end
+    check(s.rejectedReads <= 2, "repeated a rejected read during the burst")
+    s.deniedIndex.party1 = nil
+    s.auras.party1 = { { spellId = 3427, dispelName = "Disease" } }
+    advance(3); lights(8170)
+    s.auras.party1 = {}; event("UNIT_AURA", "party1"); lights(nil)
+    for _, timer in ipairs(s.timers) do check(timer.cancelled, "an aura retry is still running") end
+end)
+test("a queued full retry sleeps when new restrictions prohibit reads", function()
+    zone("party", 43); s.units.party1 = { guid = "Player-A" }; combat(true)
+    s.deniedIndex.party1 = 1
+    for i = 1, 10 do event("UNIT_AURA", "party1", { isFullUpdate = true }) end
+    check(ns.PartyNeedsRetry())
+    local before = s.auraReads.party1
+    s.secretAuras = true
+    event("ADDON_RESTRICTION_STATE_CHANGED"); advance(); advance(3)
+    eq(s.auraReads.party1, before); lights(nil)
+    for _, timer in ipairs(s.timers) do check(timer.cancelled, "obsolete aura retry is still running") end
+end)
+test("a restored raid roster honors the full aura or restriction update that unblocks a member", function()
+    for _, signal in ipairs({ "aura", "restriction" }) do
+        setup(); zone("raid", 309); s.raid = { 1, 1 }; s.units.raid2 = { guid = "Player-B" }; combat(true)
+        s.deniedIndex.raid2 = 1; event("UNIT_AURA", "raid2"); eq(s.rejectedReads, 1)
+        s.raid[1] = hidden; event("GROUP_ROSTER_UPDATE")
+        s.deniedIndex.raid2 = nil; s.auras.raid2 = { { spellId = 3427, dispelName = "Disease" } }
+        if signal == "restriction" then event("ADDON_RESTRICTION_STATE_CHANGED"); advance(.1) end
+        s.raid[1] = 1
+        if signal == "aura" then
+            s.now = s.now + 1  -- the full update arrives before the retry tick
+            event("UNIT_AURA", "raid2", { isFullUpdate = true })
+        else
+            advance(1)
+        end
+        lights(8170); eq(s.rejectedReads, 1)
+    end
+end)
+test("full updates due together reconcile a poison and a dispel exception before showing the next mark", function()
+    zone("party", 43); s.units.party1, s.units.party2 = { guid = "Player-A" }, { guid = "Player-B" }
+    combat(true)
+    for _, unit in ipairs({ "party1", "party2" }) do
+        s.deniedIndex[unit] = 1
+        for i = 1, 3 do event("UNIT_AURA", unit, { isFullUpdate = true }) end
+    end
+    s.deniedIndex.party1, s.deniedIndex.party2 = nil, nil
+    s.auras.party1 = { { spellId = 3358, dispelName = "Poison" } }
+    s.auras.party2 = { { spellId = 24321, dispelName = "Poison" } }
+    advance(3); lights(nil); check(not ns.PartyNeedsRetry())
+    s.auras.party2 = {}; event("UNIT_AURA", "party2"); lights(8166)
+end)
+test("ending a boss encounter keeps public dispel evidence while the party is still fighting", function()
+    zone("party", 43); s.units.party1 = { guid = "Player-A" }; s.units.target = { friendly = true }
+    s.auras.party1 = { { spellId = 3358, dispelName = "Poison" } }
+    combat(true); event("ENCOUNTER_START", 586); lights(8166)
+    event("ENCOUNTER_END", 586, "", 1, 5, 1); lights(8166)
+    s.auras.party1 = {}; event("UNIT_AURA", "party1"); lights(nil)
+end)
+test("an opaque aura ID retains its veto and a replacement clears it before a roster notice", function()
+    zone("party", 43); target(60)
+    s.units.party1, s.units.party2 = { guid = "Player-A" }, { guid = "Player-B" }
+    s.auras.party1 = { { spellId = 3358, dispelName = "Poison" } }
+    s.auras.party2 = { { spellId = 26180, dispelName = "Poison" } }
+    combat(true); lights(nil)
+    s.auras.party2[1].spellId = hidden
+    event("UNIT_AURA", "party2"); lights(nil)
+    s.units.party2.guid = hidden; event("GROUP_ROSTER_UPDATE"); lights(nil)
+    s.units.party2.guid = "Player-C"
+    event("UNIT_AURA", "party2"); lights(8166)
+end)
+test("unavailable or opaque permission checks never expose an old aura recommendation", function()
+    zone("party", 43); target(60); s.units.party1 = {}
+    s.auras.party1 = { { spellId = 3358, dispelName = "Poison" } }; combat(true); lights(8166)
+    local reads, predicates = s.auraReads.party1, C_Secrets
+    s.secretAuras = hidden
+    event("UNIT_AURA", hidden, hidden); lights(nil)
+    C_Secrets = nil
+    event("GROUP_ROSTER_UPDATE"); lights(nil); eq(s.auraReads.party1, reads)
+    s.secretAuras = false
+    C_Secrets = { ShouldAurasBeSecret = predicates.ShouldAurasBeSecret }
+    event("UNIT_AURA", "party1"); lights(nil); eq(s.auraReads.party1, reads)
+    C_Secrets = predicates
+    event("UNIT_AURA", "party1", { isFullUpdate = true }); lights(8166); eq(s.rejectedReads, 0)
 end)
 test("unsafe dispel auras protect the entire subgroup when the fight ID is unavailable", function()
     zone("party", 1); target(999993); s.units.party1, s.units.party2 = {}, {}; combat(true)
@@ -601,5 +970,74 @@ test("scripted frost damage, periodic fire, roots and ungroundable volleys stay 
     eq(ns.castRules[1280259][1], 8143); eq(ns.castRules[15230][1], 8177)
     eq(ns.castRules[1280356], nil); eq(ns.castRules[26180], nil); eq(ns.castRules[28169], nil)
     eq(ns.castRules[6533], nil)
+end)
+test("inaccessible cooldown and loss-of-control tables hide the mark without indexing", function()
+    local opaque = setmetatable({}, {
+        __index = function() error("indexed inaccessible table") end,
+    })
+    local getCooldown = C_Spell.GetSpellCooldown
+    local getControl = C_Spell.GetSpellLossOfControlCooldownInfo
+    local prevAccess = canaccesstable
+    local ok, err = pcall(function()
+        canaccesstable = function(value) return value ~= opaque end
+        target(4699); lights(8166)
+
+        C_Spell.GetSpellCooldown = function(id)
+            if id == 61304 then return opaque end
+            return getCooldown(id)
+        end
+        event("SPELL_UPDATE_COOLDOWN"); lights(nil)
+        advance(); lights(nil)
+        C_Spell.GetSpellCooldown = getCooldown
+        advance(); lights(8166)
+
+        C_Spell.GetSpellCooldown = function(id)
+            if id == 8166 then return opaque end
+            return getCooldown(id)
+        end
+        event("SPELL_UPDATE_COOLDOWN"); lights(nil)
+        advance(); lights(nil)
+        C_Spell.GetSpellCooldown = getCooldown
+        advance(); lights(8166)
+
+        C_Spell.GetSpellLossOfControlCooldownInfo = function(id)
+            if id == 8166 then return opaque end
+            return getControl(id)
+        end
+        event("SPELL_UPDATE_COOLDOWN"); lights(nil)
+        advance(); lights(nil)
+        C_Spell.GetSpellLossOfControlCooldownInfo = getControl
+        advance(); lights(8166)
+    end)
+    canaccesstable = prevAccess
+    C_Spell.GetSpellCooldown = getCooldown
+    C_Spell.GetSpellLossOfControlCooldownInfo = getControl
+    if not ok then error(err, 0) end
+end)
+test("Onyxia's Lair clears on a secret ENCOUNTER_END kill using the tracked encounter key", function()
+    zone("raid", 249); target(10184); lights(8184)
+    event("ENCOUNTER_START", 1084); lights(8184)
+    event("ENCOUNTER_END", hidden, "", 9, 40, 0)
+    target(10184); lights(8184)
+    event("ENCOUNTER_START", 1084); lights(8184)
+    event("ENCOUNTER_END", hidden, "", 9, 40, 1); lights(nil)
+    target(10184); lights(nil)
+
+    setup()
+    zone("raid", 249); target(10184); lights(8184)
+    event("ENCOUNTER_START", hidden); lights(nil)
+    creature("boss1", 10184); event("INSTANCE_ENCOUNTER_ENGAGE_UNIT"); lights(8184)
+    creature("boss1", nil); event("ENCOUNTER_END", hidden, "", 9, 40, 0)
+    target(10184); lights(8184)
+
+    target(nil); event("ENCOUNTER_START", hidden); lights(nil)
+    creature("boss1", 10184); event("INSTANCE_ENCOUNTER_ENGAGE_UNIT"); lights(8184)
+    creature("boss1", nil); event("ENCOUNTER_END", 999, "", 9, 40, 1)
+    target(10184); lights(8184)
+
+    target(nil); event("ENCOUNTER_START", hidden); lights(nil)
+    creature("boss1", 10184); event("INSTANCE_ENCOUNTER_ENGAGE_UNIT"); lights(8184)
+    creature("boss1", nil); event("ENCOUNTER_END", hidden, "", 9, 40, 1); lights(nil)
+    target(10184); lights(nil)
 end)
 print(("%d totem advisor tests passed"):format(tests))

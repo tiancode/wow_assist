@@ -999,6 +999,73 @@ test("cast macros and shortcut help agree with the character's spellbook", funct
     assert(help:find("治疗波", 1, true) and help:find("治疗链（未学）", 1, true))
 end)
 
+test("C_SpellBook ignores FutureSpell and Flyout entries while binding learned spells", function()
+    local savedSpellBook, savedEnum = C_SpellBook, Enum
+    local ok, err = pcall(function()
+        Enum = {
+            LuaCurveType = savedEnum.LuaCurveType,
+            UnitIncomingHealClampMode = savedEnum.UnitIncomingHealClampMode,
+            SpellBookSpellBank = { Player = 0 },
+            SpellBookItemType = { Spell = 1, FutureSpell = 3, Flyout = 4 },
+        }
+        local items = {
+            { name = "治疗波", itemType = Enum.SpellBookItemType.Spell, spellID = 331, isPassive = false, isOffSpec = false },
+            { name = "次级治疗波", itemType = Enum.SpellBookItemType.FutureSpell, spellID = 8004, isPassive = false, isOffSpec = false },
+            { name = "治疗链", itemType = Enum.SpellBookItemType.Flyout, actionID = 1064, isPassive = false, isOffSpec = false },
+            { name = "消毒术", itemType = Enum.SpellBookItemType.Spell, spellID = 526, isPassive = true, isOffSpec = false },
+            { name = "祛病术", itemType = Enum.SpellBookItemType.Spell, spellID = 2870, isPassive = false, isOffSpec = true },
+        }
+        C_SpellBook = {
+            GetNumSpellBookSkillLines = function() return 1 end,
+            GetSpellBookSkillLineInfo = function(tab)
+                assert(tab == 1)
+                return { itemIndexOffset = 0, numSpellBookItems = #items }
+            end,
+            GetSpellBookItemInfo = function(index, bank)
+                assert(bank == Enum.SpellBookSpellBank.Player)
+                return items[index]
+            end,
+            GetSpellBookItemName = function(index, bank)
+                assert(bank == Enum.SpellBookSpellBank.Player)
+                return items[index] and items[index].name
+            end,
+        }
+        local card, addon = login({})
+        assert(addon.resolvedBindings[1].available, "learned Spell should be available")
+        assert(card.attributes.type1 == "macro" and card.attributes.macrotext1 == "/cast [@party1,help,nodead] 治疗波")
+        assert(not addon.resolvedBindings[2].available, "FutureSpell should not be available")
+        assert(card.attributes.type2 == "none" and card.attributes.macrotext2 == nil)
+        assert(not addon.resolvedBindings[3].available, "Flyout should not be available")
+        assert(card.attributes["shift-type1"] == "none" and card.attributes["shift-macrotext1"] == nil)
+        assert(not addon.resolvedBindings[4].available and not addon.resolvedBindings[5].available)
+        assert(card.attributes["ctrl-type1"] == "none" and card.attributes["ctrl-macrotext1"] == nil)
+        assert(card.attributes["ctrl-type2"] == "none" and card.attributes["ctrl-macrotext2"] == nil)
+        local lessons = addon.TrainingLessons(addon.resolvedBindings)
+        assert(#lessons == 1 and lessons[1].action.id == 331, "only learned Spell should appear in trainer lessons")
+        assert(NaiMaAssistCharDB.diagnostics.trainingLessons == 1)
+        messages = {}
+        SlashCmdList.NAIMAASSIST("")
+        local help = table.concat(messages, "\n")
+        assert(help:find("左键 治疗波", 1, true) and not help:find("左键 治疗波（未学）", 1, true))
+        assert(help:find("次级治疗波（未学）", 1, true) and help:find("治疗链（未学）", 1, true))
+
+        items[2].itemType = Enum.SpellBookItemType.Spell
+        fire("SPELLS_CHANGED")
+        assert(addon.resolvedBindings[2].available and card.attributes.type2 == "macro")
+        assert(card.attributes.macrotext2 == "/cast [@party1,help,nodead] 次级治疗波")
+        assert(not addon.resolvedBindings[3].available and card.attributes["shift-type1"] == "none")
+        assert(#addon.TrainingLessons(addon.resolvedBindings) == 2)
+
+        Enum.SpellBookItemType = nil
+        items = { { name = "治疗波", spellID = 331, isPassive = false, isOffSpec = false } }
+        fire("SPELLS_CHANGED")
+        assert(addon.resolvedBindings[1].available and card.attributes.type1 == "macro")
+        assert(not addon.resolvedBindings[2].available and card.attributes.type2 == "none")
+    end)
+    C_SpellBook, Enum = savedSpellBook, savedEnum
+    assert(ok, err)
+end)
+
 test("lessons use base spell IDs across ranks and binding order", function()
     local _, addon = login({})
     local known = {}
@@ -1964,6 +2031,202 @@ test("range ticks track visible cards and resync after visibility or roster chan
     unitData.raid40 = { name = "Replacement", health = 72, power = 41 }
     fire("GROUP_ROSTER_UPDATE")
     assert(cards.raid40.nameText.text == "Replacement" and cards.raid40.power.value == 41)
+end)
+
+test("unit events with a secret unit token never index visibleCardsByUnit or raise errors", function()
+    local card, addon = login({ calculator = calculator, curve = true })
+    local visibleCards
+    for i = 1, 10 do
+        local name, value = debug.getupvalue(addon.VisibleCard, i)
+        if not name then break end
+        if name == "visibleCardsByUnit" then
+            visibleCards = value
+            break
+        end
+    end
+    assert(type(visibleCards) == "table", "missing visibleCardsByUnit upvalue")
+    local function restrictedOperation() error("Lua inspected a restricted unit value") end
+    local opaque = { __eq = restrictedOperation, __lt = restrictedOperation, __tostring = restrictedOperation }
+    local secretUnit = setmetatable({}, opaque)
+    local savedIsSecret = issecretvalue
+    local ok, err = pcall(function()
+        setmetatable(visibleCards, {
+            __index = function(_, key)
+                assert(not (issecretvalue and issecretvalue(key)), "indexed visibleCardsByUnit with a secret unit")
+            end,
+        })
+        issecretvalue = function(value) return rawequal(value, secretUnit) end
+        assert(addon.VisibleCard(secretUnit) == nil, "secret unit should not resolve to a card")
+        assert(addon.VisibleCard(nil) == nil and addon.VisibleCard(false) == nil)
+        assert(addon.VisibleCard("party1") == card)
+        assert(addon.VisibleCard("target") == nil)
+        local events = {
+            "UNIT_HEALTH", "UNIT_MAXHEALTH", "UNIT_POWER_UPDATE", "UNIT_MAXPOWER",
+            "UNIT_DISPLAYPOWER", "UNIT_HEAL_PREDICTION", "UNIT_FLAGS",
+            "UNIT_NAME_UPDATE", "UNIT_CONNECTION",
+        }
+        combat = true
+        fire("PLAYER_REGEN_DISABLED")
+        local counts = countCalls({ "UnitHealth", "UnitPower", "UnitName", "UnitGetDetailedHealPrediction" }, function()
+            for _, event in ipairs(events) do
+                fire(event, secretUnit)
+            end
+        end)
+        for name, count in pairs(counts) do
+            assert(count == 0, name .. " called for a secret unit event")
+        end
+        assert(listeners.UNIT_HEALTH.OnUpdate == nil, "secret unit queued a deferred health update")
+        assert(#NaiMaAssistDB.errors == 0)
+
+        -- A secret value must also be ignored even when its underlying string matches a visible unit.
+        issecretvalue = function(value) return value == "party1" end
+        assert(addon.VisibleCard("party1") == nil, "secret matching unit key should not resolve to a card")
+        local secretStringCalls = countCalls({ "UnitHealth", "UnitPower", "UnitName", "UnitGetDetailedHealPrediction" }, function()
+            for _, event in ipairs(events) do
+                fire(event, "party1")
+            end
+        end)
+        for name, count in pairs(secretStringCalls) do
+            assert(count == 0, name .. " called for a secret matching unit key")
+        end
+        assert(#NaiMaAssistDB.errors == 0)
+    end)
+    setmetatable(visibleCards, nil)
+    issecretvalue = savedIsSecret
+    assert(ok, err)
+    assert(addon.VisibleCard("party1") == card)
+end)
+
+local function loadFreshAddon(options)
+    options = options or {}
+    listeners, cards = {}, {}
+    now, timers = 100, {}
+    combat, connected, dead = options.combat or false, true, false
+    UIParent:SetSize(options.screenWidth or 1920, options.screenHeight or 1080)
+    UIParent:SetScale(options.uiScale or 1)
+    raidSize, unitData, messages, shiftDown = options.raidSize or 0, {}, {}, false
+    instanceType, raidSubgroups, playerRaidIndex = options.instanceType or "none", options.subgroups, options.playerIndex or 1
+    spellbook, C_Spell, issecretvalue = options.spells or spells, options.spellAPI, nil
+    CurveConstants, UnitHealthPercent = nil, nil
+    C_AddOns = { GetAddOnMetadata = function(name, key)
+        if name == "NaiMaAssist" and key == "Version" then return "test-version" end
+    end }
+    NaiMaAssistAnchor, NaiMaAssistHelp, NaiMaAssistTrainer = nil, nil, nil
+    NaiMaAssistDB, NaiMaAssistCharDB = options.db, options.saved
+    CreateUnitHealPredictionCalculator, UnitGetDetailedHealPrediction, C_CurveUtil = nil, nil, nil
+    UnitInRange, UnitIsVisible, UnitGUID = nil, nil, defaultGUID
+    local addon = {}
+    for line in io.lines(addonDirectory .. "/NaiMaAssist.toc") do
+        local file = line:match("^%s*([%w_]+%.lua)%s*$")
+        if file then assert(loadfile(addonDirectory .. "/" .. file))("NaiMaAssist", addon) end
+    end
+    return addon
+end
+
+test("scale slash command rejects NaN, infinities and out-of-range values without altering saved scale", function()
+    login({ saved = { scale = 1.25 } })
+    assert(NaiMaAssistCharDB.scale == 1.25 and NaiMaAssistAnchor:GetScale() == 1.25)
+    for _, bad in ipairs({ "nan", "NaN", "-nan", "inf", "INF", "-inf", "0.69", "1.61", "abc", "" }) do
+        messages = {}
+        SlashCmdList.NAIMAASSIST("scale " .. bad)
+        assert(NaiMaAssistCharDB.scale == 1.25, "saved scale changed for " .. bad)
+        assert(NaiMaAssistAnchor:GetScale() == 1.25, "anchor scale changed for " .. bad)
+        assert(#NaiMaAssistDB.errors == 0, "unexpected error for " .. bad)
+        assert(table.concat(messages, "\n"):find("用法：/naima scale", 1, true), "missing usage message for " .. bad)
+    end
+    SlashCmdList.NAIMAASSIST("scale 0.7")
+    assert(NaiMaAssistCharDB.scale == 0.7 and NaiMaAssistAnchor:GetScale() == 0.7)
+    SlashCmdList.NAIMAASSIST("scale 1.6")
+    assert(NaiMaAssistCharDB.scale == 1.6 and NaiMaAssistAnchor:GetScale() == 1.6)
+    assert(#NaiMaAssistDB.errors == 0)
+end)
+
+test("test, scale and reset slash commands are safe before UI initialization and wrap errors via Safe", function()
+    local addon = loadFreshAddon({ combat = true, db = {}, saved = { scale = 1.1 } })
+    fire("ADDON_LOADED", "NaiMaAssist")
+    fire("PLAYER_LOGIN")
+    assert(not addon.initialized and NaiMaAssistAnchor == nil)
+    SlashCmdList.NAIMAASSIST("test")
+    SlashCmdList.NAIMAASSIST("scale 1.2")
+    SlashCmdList.NAIMAASSIST("reset")
+    assert(NaiMaAssistCharDB.scale == 1.1 and #NaiMaAssistDB.errors == 0)
+    combat = false
+    SlashCmdList.NAIMAASSIST("test")
+    assert(not addon.initialized and NaiMaAssistTrainer == nil and #NaiMaAssistDB.errors == 0)
+    SlashCmdList.NAIMAASSIST("scale 1.2")
+    assert(NaiMaAssistCharDB.scale == 1.2 and #NaiMaAssistDB.errors == 0)
+    fire("PLAYER_REGEN_ENABLED")
+    assert(addon.initialized and NaiMaAssistAnchor:GetScale() == 1.2 and #NaiMaAssistDB.errors == 0)
+
+    local savedPos = { point = "TOPLEFT", relativePoint = "TOPLEFT", x = 50, y = -50, screenUnits = true }
+    addon = loadFreshAddon({ db = {}, saved = { scale = 1.4, position = savedPos } })
+    fire("ADDON_LOADED", "NaiMaAssist")
+    local origBuildFrames = addon.BuildFrames
+    addon.BuildFrames = function() error("simulated init failure") end
+    listeners.PLAYER_LOGIN:OnEvent("PLAYER_LOGIN")
+    addon.BuildFrames = origBuildFrames
+    assert(not addon.initialized and #NaiMaAssistDB.errors == 1)
+    NaiMaAssistDB.errors = {}
+    SlashCmdList.NAIMAASSIST("test")
+    SlashCmdList.NAIMAASSIST("reset")
+    assert(NaiMaAssistCharDB.position == nil and NaiMaAssistCharDB.scale == 1 and #NaiMaAssistDB.errors == 0)
+    fire("PLAYER_REGEN_ENABLED")
+    assert(addon.initialized and NaiMaAssistAnchor:GetScale() == 1 and NaiMaAssistCharDB.position == nil)
+
+    local origPlace = addon.Place
+    local boomMessage
+    addon.Place = function() error(boomMessage) end
+    boomMessage = "scale place boom"
+    SlashCmdList.NAIMAASSIST("scale 1.3")
+    boomMessage = "reset place boom"
+    SlashCmdList.NAIMAASSIST("reset")
+    addon.Place = origPlace
+    assert(#NaiMaAssistDB.errors == 2)
+    assert(NaiMaAssistDB.errors[1]:find("scale place boom", 1, true))
+    assert(NaiMaAssistDB.errors[2]:find("reset place boom", 1, true))
+end)
+
+test("Safe initializes NaiMaAssistDB.errors when invoked before ADDON_LOADED", function()
+    local addon = loadFreshAddon({ db = nil, saved = nil })
+    assert(NaiMaAssistDB == nil and NaiMaAssistCharDB == nil)
+    local ok = addon.Safe(function() error("pre-load error") end)
+    assert(ok == false)
+    assert(type(NaiMaAssistDB) == "table" and type(NaiMaAssistDB.errors) == "table")
+    assert(#NaiMaAssistDB.errors == 1 and NaiMaAssistDB.errors[1]:find("pre-load error", 1, true))
+    NaiMaAssistDB = nil
+    SlashCmdList.NAIMAASSIST("scale 1.2")
+    assert(type(NaiMaAssistDB) == "table" and #NaiMaAssistDB.errors == 1)
+    fire("ADDON_LOADED", "NaiMaAssist")
+    assert(type(NaiMaAssistDB.previousErrors) == "table" and #NaiMaAssistDB.previousErrors == 1)
+    assert(#NaiMaAssistDB.errors == 0)
+end)
+
+test("a parked raid button joining in combat expands and scales safely when drag-bar-space is nil", function()
+    local groups = { 1, 2 }
+    login({ raidSize = 2, instanceType = "raid", subgroups = groups,
+        screenWidth = 800, screenHeight = 200, saved = { scale = 1.6 } })
+    local card, root = cards.raid3, cards.raid3.groupRoot
+    card:Hide()
+    root:SetAttribute("drag-bar-space", nil)
+    local oldHeight = root:GetHeight()
+    local sw, sh = root:GetAttribute("screen-width"), root:GetAttribute("screen-height")
+    assert(sw and sh and root:GetAttribute("drag-bar-space") == nil)
+    combat = true
+    fire("PLAYER_REGEN_DISABLED")
+    raidSize, groups[3] = 3, 1
+    card:Show()
+    assert(root:GetHeight() > oldHeight, "raidRoot did not expand")
+    local scale = root:GetScale()
+    local expectedScale = math.min(1, sw / root:GetWidth(), sh / root:GetHeight())
+    assert(type(scale) == "number" and scale > 0 and scale <= 1, "invalid raidRoot scale: " .. tostring(scale))
+    assert(math.abs(scale - expectedScale) < .00001, "unexpected raidRoot scale")
+    for i = 1, 3 do onScreen(cards["raid" .. i]) end
+    assert(#NaiMaAssistDB.errors == 0)
+    fire("GROUP_ROSTER_UPDATE")
+    combat = false
+    fire("PLAYER_REGEN_ENABLED")
+    assert(root:GetScale() > 0 and root:GetScale() <= 1)
+    for i = 1, 3 do onScreen(cards["raid" .. i]) end
 end)
 
 if failures > 0 then os.exit(1) end

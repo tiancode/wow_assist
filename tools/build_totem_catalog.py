@@ -7,8 +7,8 @@ totem_encounter_spells.tsv records additional published Forever observations.
 No source addon code is executed or included in the game addon.
 """
 import argparse
-import csv
 from collections import Counter, defaultdict
+import csv
 import gzip
 from pathlib import Path
 import re
@@ -175,18 +175,9 @@ def grouped(lines, target, mapping, refs):
         lines.append("})")
 
 
-def build(directory, archive, classic):
-    spell_map = spell_rules(directory)
-    casts = bestiary_spells(archive)
-    names = npc_names(directory)
-    locations = classic_records(classic, casts, spell_map, names.keys() | casts.keys())
-    by_name = defaultdict(list)
-    for i, name in names.items():
-        by_name[normalize(name)].append(i)
-    observed = defaultdict(set)
-    specific_npcs = defaultdict(set)
-    extra = Path(__file__).with_name("totem_encounter_spells.tsv")
-    for line in extra.read_text().splitlines():
+def _load_observations(path, casts, locations):
+    observed, specific_npcs = defaultdict(set), defaultdict(set)
+    for line in path.read_text().splitlines():
         line = line.partition("#")[0].strip()
         if not line:
             continue
@@ -198,7 +189,10 @@ def build(directory, archive, classic):
         if npc:
             casts.setdefault(npc, set()).update(spells)
             locations[npc].add(area)
-    mobs = {i: profile(spells, spell_map, BLOCKED.get(i, ())) for i, spells in casts.items()}
+    return observed, specific_npcs
+
+
+def _build_encounters(directory, by_name, casts, locations, spell_map, observed, specific_npcs):
     encounters, map_bosses = {}, {}
     for row in records(directory / "dungeon-table.csv"):
         area, enc = int(row["MapID"]), int(row["ID"])
@@ -213,9 +207,12 @@ def build(directory, archive, classic):
         for npc in ids:
             spells.update(casts.get(npc, ()))
         excluded = {t for i in ids for t in BLOCKED.get(i, ())}
-        rec = profile(spells, spell_map, excluded)
-        encounters[area, enc] = rec
+        encounters[area, enc] = profile(spells, spell_map, excluded)
         map_bosses[area, enc] = ids
+    return encounters, map_bosses
+
+
+def _render_catalog(spell_map, mobs, encounters, map_bosses, locations):
     unique = (set(spell_map.values()) | set(mobs.values()) | set(encounters.values())) - {()}
     refs = {v: i for i, v in enumerate(sorted(unique), 1)}
     lines = [
@@ -225,8 +222,10 @@ def build(directory, archive, classic):
         "-- Creature identities: https://github.com/Questie/QuestieDB",
         "-- Classic spawns and explicit creature casts: https://github.com/cmangos/classic-db",
         "-- Dungeon observations and their sources are in tools/totem_encounter_spells.tsv.",
-        "local _, ns = ...", "local function assign(target, rules, ids)",
-        "    for _, id in ipairs(ids) do target[id] = target[id] or rules end", "end",
+        "local _, ns = ...",
+        "local function assign(target, rules, ids)",
+        "    for _, id in ipairs(ids) do target[id] = target[id] or rules end",
+        "end",
     ]
     for v, i in refs.items():
         lines.append(f"local p{i} = {{ " + ", ".join(map(str, v)) + " }")
@@ -234,11 +233,18 @@ def build(directory, archive, classic):
     grouped(lines, "ns.creatureRules", {i: v for i, v in mobs.items() if not locations[i]}, refs)
     grouped(lines, "ns.world", {i: v for i, v in mobs.items() if locations[i] & {0, 1}}, refs)
     grouped(lines, "ns.castRules", spell_map, refs)
-    lines.extend(["", "local area", "local function zone(map)",
-                  "    area = ns.instances[map] or { encounters = {} }",
-                  "    ns.instances[map] = area", "    area.creatures = area.creatures or {}", "end",
-                  "local function boss(id, rules, ...)", "    area.encounters[id] = area.encounters[id] or rules",
-                  "    for i = 1, select('#', ...) do area.creatures[select(i, ...)] = id end", "end"])
+    lines.extend([
+        "", "local area",
+        "local function zone(map)",
+        "    area = ns.instances[map] or { encounters = {} }",
+        "    ns.instances[map] = area",
+        "    area.creatures = area.creatures or {}",
+        "end",
+        "local function boss(id, rules, ...)",
+        "    area.encounters[id] = area.encounters[id] or rules",
+        "    for i = 1, select('#', ...) do area.creatures[select(i, ...)] = id end",
+        "end",
+    ])
     last = None
     for (area, enc), rec in sorted(encounters.items()):
         if area != last:
@@ -250,12 +256,29 @@ def build(directory, archive, classic):
         # Even a mechanics-free boss can have a reviewed override in Rules.lua.
         if ids or rec:
             lines.append("boss(" + ", ".join(args) + ")")
-    lines.extend(["", "ns.instanceBoss = {}",
-                  "for _, instance in pairs(ns.instances) do",
-                  "    for npc, rule in pairs(instance.creatures or {}) do",
-                  "        if type(rule) == 'number' then ns.instanceBoss[npc] = true end",
-                  "    end", "end"])
-    return "\n".join(lines) + "\n", mobs, encounters, spell_map
+    lines.extend([
+        "", "ns.instanceBoss = {}",
+        "for _, instance in pairs(ns.instances) do",
+        "    for npc, rule in pairs(instance.creatures or {}) do",
+        "        if type(rule) == 'number' then ns.instanceBoss[npc] = true end",
+        "    end",
+        "end",
+    ])
+    return "\n".join(lines) + "\n"
+
+
+def build(directory, archive, classic):
+    spell_map = spell_rules(directory)
+    casts = bestiary_spells(archive)
+    names = npc_names(directory)
+    locations = classic_records(classic, casts, spell_map, names.keys() | casts.keys())
+    by_name = defaultdict(list)
+    for i, name in names.items():
+        by_name[normalize(name)].append(i)
+    observed, specific_npcs = _load_observations(Path(__file__).with_name("totem_encounter_spells.tsv"), casts, locations)
+    mobs = {i: profile(spells, spell_map, BLOCKED.get(i, ())) for i, spells in casts.items()}
+    encounters, map_bosses = _build_encounters(directory, by_name, casts, locations, spell_map, observed, specific_npcs)
+    return _render_catalog(spell_map, mobs, encounters, map_bosses, locations), mobs, encounters, spell_map
 
 
 if __name__ == "__main__":

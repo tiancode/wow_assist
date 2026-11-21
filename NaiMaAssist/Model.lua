@@ -2,6 +2,21 @@ local addonName, A = ...
 local getMetadata = C_AddOns and C_AddOns.GetAddOnMetadata or GetAddOnMetadata
 A.version = getMetadata and getMetadata(addonName, "Version") or "?"
 
+A.FONT = STANDARD_TEXT_FONT or "Fonts\\ARKai_T.ttf"
+A.WHITE = "Interface\\Buttons\\WHITE8X8"
+A.BASE_HEALTH_COLOR = { 0.12, 0.63, 0.43 }
+A.CARD_WIDTH, A.CARD_HEIGHT, A.CARD_GAP, A.RAID_PADDING = 132, 52, 4, 2
+
+function A.Secret(value)
+    return issecretvalue and issecretvalue(value)
+end
+
+local function ShallowCopy(source)
+    local copy = {}
+    for key, value in pairs(source) do copy[key] = value end
+    return copy
+end
+
 A.bindings = {
     { key = "左键", modifier = "", button = 1, id = 331, name = "治疗波" },
     { key = "右键", modifier = "", button = 2, id = 8004, name = "次级治疗波" },
@@ -10,11 +25,14 @@ A.bindings = {
     { key = "Ctrl + 右键", modifier = "ctrl-", button = 2, id = 2870, name = "祛病术" },
 }
 
+function A.BindingLabel(binding)
+    return binding.available and binding.spell or binding.spell .. "（未学）"
+end
+
 function A.ResolveBindings(class, known, spellName)
     local result = {}
     for i, definition in ipairs(A.bindings) do
-        local entry = {}
-        for key, value in pairs(definition) do entry[key] = value end
+        local entry = ShallowCopy(definition)
         local name = spellName(definition.id) or definition.name
         if known[name] == nil and known[definition.name] ~= nil then name = definition.name end
         entry.spell = name
@@ -54,8 +72,7 @@ function A.TrainingLessons(resolved)
     for _, binding in ipairs(resolved) do
         local source = lessonsBySpellID[binding.id]
         if binding.available and source then
-            local lesson = {}
-            for key, value in pairs(source) do lesson[key] = value end
+            local lesson = ShallowCopy(source)
             lesson.action = binding
             result[#result + 1] = lesson
         end

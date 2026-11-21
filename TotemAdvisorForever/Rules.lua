@@ -1,26 +1,35 @@
 local _, ns = ...
 
-local tremor, poison, disease = 8143, 8166, 8170
-local fireResist, frostResist, natureResist = 8184, 8181, 10595
+local T = {
+    tremor = 8143, poison = 8166, disease = 8170,
+    fire = 8184, frost = 8181, nature = 10595, grounding = 8177,
+    recall = 36936, gcd = 61304,
+}
+ns.totem = T
+
+local blockPoison = { [T.poison] = true }
+local blockDisease = { [T.disease] = true }
+local blockWyvern = { [T.poison] = true, [T.tremor] = true }
+ns.allDispelBlocks = { [T.poison] = true, [T.disease] = true, [T.tremor] = true }
+
 -- Hakkar's Poisonous Blood protects against Blood Siphon. Breaking Huhuran's
 -- Wyvern Sting causes damage, and removing Mutating Injection drops a cloud.
-ns.unsafeDispel = { [24320] = poison, [24321] = poison, [26180] = poison, [28169] = disease }
-ns.encounterBlocks = { [793] = { [poison] = true }, [714] = { [poison] = true, [tremor] = true },
-    [1111] = { [disease] = true } }
+ns.unsafeDispel = { [24320] = blockPoison, [24321] = blockPoison, [26180] = blockWyvern, [28169] = blockDisease }
+ns.encounterBlocks = { [793] = blockPoison, [714] = blockWyvern, [1111] = blockDisease }
 ns.changingSchool = { [3502] = true } -- Nanaya empowers one crystal at a time.
 
 -- Map IDs are GetInstanceInfo's instanceMapID, encounter IDs are ENCOUNTER_START IDs.
 -- Boss creatures refer to their encounter ID so pre-pull casts count in the fight.
 -- Each list is in casting order and contains at most one choice per element.
-local tremorOnly = { tremor }
-local venom = { poison }
-local plague = { disease }
-local heat = { fireResist }
-local frost = { frostResist }
-local lightning = { natureResist }
-local cobrahn = { tremor, poison }
-local magmadar = { tremor, fireResist }
-local onyxia = { fireResist, tremor }
+local tremorOnly = { T.tremor }
+local venom = { T.poison }
+local plague = { T.disease }
+local heat = { T.fire }
+local frost = { T.frost }
+local lightning = { T.nature }
+local cobrahn = { T.tremor, T.poison }
+local magmadar = { T.tremor, T.fire }
+local onyxia = { T.fire, T.tremor }
 
 ns.instances = {
     -- Wailing Caverns. Druid's Slumber, Cobrahn's snakes, Skum's Chained Bolt.
@@ -39,11 +48,11 @@ ns.instances = {
     [129] = { encounters = { [2781] = plague, [2785] = frost }, creatures = { [7356] = 2781, [7358] = 2785 } },
     -- Withermaw fears the party and summons disease-carrying maggots.
     -- https://www.warcrafttavern.com/forever/guides/blackmaw-hold/
-    [2974] = { encounters = { [3315] = { tremor, disease }, [3334] = tremorOnly } },
+    [2974] = { encounters = { [3315] = { T.tremor, T.disease }, [3334] = tremorOnly } },
     -- Shaper's Terrace. Titanosaur fears, Venomridge poisons, the two raptors deal fire and frost.
     -- Nanaya changes school with the crystal; her current cast supplies the recommendation.
     -- https://www.warcrafttavern.com/forever/guides/shapers-terrace/
-    [3001] = { encounters = { [3498] = tremorOnly, [3499] = { fireResist, frostResist },
+    [3001] = { encounters = { [3498] = tremorOnly, [3499] = { T.fire, T.frost },
         [3500] = lightning, [3501] = venom, [3503] = heat, [3505] = lightning, [3597] = frost } },
     -- The Deathless Sorcerers in Marrow's encounter cast Fireball.
     [2970] = { encounters = { [3478] = heat }, creatures = { [260214] = heat, [268476] = heat, [270913] = heat } },
