@@ -81,6 +81,10 @@ class PanelTests(unittest.TestCase):
     def test_packed_masks_match_reference(self):
         subprocess.run(["lua", "wow_mcp/tests/qr_masks.lua"], cwd=ROOT, check=True)
 
+    def test_live_updates_do_not_evict_static_qr_pages(self):
+        subprocess.run(["lua", "wow_mcp/tests/panel_fixture.lua", str(self.now), "small", "pagecache"],
+                       cwd=ROOT, check=True)
+
     def test_cancelled_hidden_layer_never_leaks_into_next_snapshot(self):
         restored = lua_panels(self.now, sample="cancel")
         self.assertEqual([x.tobytes() for x in restored], [x.tobytes() for x in self.small])

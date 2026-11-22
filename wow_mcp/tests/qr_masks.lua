@@ -28,3 +28,38 @@ verify("HELLO WORLD", 4)
 verify(string.rep("任务\0\255", 31), 2)
 verify(string.rep("x", 510), 3)
 verify(string.rep("任务\0\255", 31), 2)
+
+-- Exercise both tail widths and the reference's last-bit boundary for vertical
+-- finders, at every byte alignment. A finder with two margins counts once.
+local start = qr.build_line_scorer()
+local function checkLine(line)
+    local runScore = 0
+    for run in line:gmatch("00000+") do runScore=runScore+#run-2 end
+    for run in line:gmatch("11111+") do runScore=runScore+#run-2 end
+    local function expected(bits)
+        local total = runScore
+        for i=1,#bits-6 do
+            if bits:sub(i,i+6)=="1011101" and ((i>4 and bits:sub(i-4,i-1)=="0000") or
+                    bits:sub(i+7,i+10)=="0000") then total=total+40 end
+        end
+        return total
+    end
+    local state, score = start, 0
+    local tail = #line%8
+    for i=1,#line-tail,8 do
+        local b = tonumber(line:sub(i,i+7),2)
+        score, state = score+state.score[b], state.nextByte[b]
+    end
+    local last = tonumber(line:sub(-tail),2)*2^(8-tail)
+    assert(score+state.rowEnd[tail][last]==expected(line))
+    assert(score+state.columnEnd[tail][last]==expected(line:sub(1,-2)))
+end
+for _, size in ipairs({21,25,53,177}) do
+    for _, pattern in ipairs({"00001011101","10111010000","000010111010000","11111111111000000"}) do
+        for offset=0,size-#pattern do
+            local left = string.rep("10",size):sub(1,offset)
+            local right = string.rep("01",size):sub(1,size-#pattern-offset)
+            checkLine(left..pattern..right)
+        end
+    end
+end

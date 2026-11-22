@@ -136,7 +136,7 @@ local inWorld, worker = false, nil
 local clock = GetTimePreciseSec or function() return debugprofilestop() / 1000 end
 local deadline, lastPublish, lastSample, liveFrames, combat
 local liveIndex, replayIndex, highSinceDetail = 1,1,0
-local codeCache, cacheKeys, cacheSlot = {}, {}, 1
+local liveCodes
 local function checkpoint()
     if clock() >= deadline then coroutine.yield() end
 end
@@ -159,7 +159,7 @@ end
 local function refresh()
     M.setCollectionActive(not not (inWorld and WoWMCPSettings and WoWMCPSettings.enabled))
     if not inWorld or not WoWMCPSettings or not WoWMCPSettings.enabled then
-        if liveFrames then codeCache, cacheKeys, cacheSlot = {}, {}, 1 end
+        liveCodes = nil
         worker, liveFrames, lastPublish, lastSample = nil,nil,nil,nil
         liveIndex, replayIndex, highSinceDetail = 1,1,0
         events:SetScript("OnUpdate", nil)
@@ -171,27 +171,33 @@ local function refresh()
         local now = clock()
         if not liveFrames or (liveIndex>#liveFrames and now-lastSample>=1) then
             liveFrames, combat = M.liveFrames(checkpoint)
+            liveCodes = {}
             liveIndex, replayIndex, lastSample = 1,1,now
         end
-        local message
-        if highSinceDetail >= (combat and 5 or 2) and liveIndex ~= 1 then message = M.nextDetailFrame() end
+        local message, codes, page
+        if highSinceDetail >= (combat and 5 or 2) and liveIndex ~= 1 then
+            message, codes, page = M.nextDetailFrame()
+        end
         if message then
             highSinceDetail = 0
-        elseif liveIndex<=#liveFrames then
-            message = liveFrames[liveIndex]
-            liveIndex, highSinceDetail = liveIndex+1, highSinceDetail+1
         else
-            message = liveFrames[replayIndex]
-            replayIndex, highSinceDetail = replayIndex%#liveFrames+1, highSinceDetail+1
+            if liveIndex<=#liveFrames then
+                page = liveIndex
+                liveIndex = liveIndex+1
+            else
+                page = replayIndex
+                replayIndex = replayIndex%#liveFrames+1
+            end
+            message = liveFrames[page]
+            if page<=64 then codes = liveCodes end
+            highSinceDetail = highSinceDetail+1
         end
-        local code = codeCache[message]
+        local code = codes and codes[page]
         if not code then
             local ok
             ok, code = M.qrcode(message, 2, nil, checkpoint, true)
             assert(ok, code)
-            if cacheKeys[cacheSlot] then codeCache[cacheKeys[cacheSlot]] = nil end
-            codeCache[message], cacheKeys[cacheSlot] = code, message
-            cacheSlot = cacheSlot%64+1
+            if codes then codes[page] = code end
         end
         return prepare(code, checkpoint)
     end)

@@ -111,3 +111,41 @@ for i=4,9 do
     questProgress=i; event("QUEST_LOG_UPDATE"); flush(); emit("rapidquests",1)
 end
 M.setCollectionActive(false); M.setCollectionActive(true); flush(); emit("relogin",1)
+
+local function firstInventoryPage()
+    for i=1,1000 do
+        local packet, codes, page = M.nextDetailFrame()
+        if packet and packet:sub(8,8)=="I" and page==1 then return packet, codes end
+    end
+    error("missing inventory page")
+end
+local packet, codes = firstInventoryPage()
+codes[1] = "cached QR"
+event("BAG_UPDATE_DELAYED"); flush()
+local unchanged, sameCodes = firstInventoryPage()
+assert(unchanged==packet and sameCodes[1]=="cached QR", "identical rescan evicted the stable QR")
+
+-- Interrupt a suspended pickup scan at its first slot, then send multiple bag
+-- updates before the next frame. Only the newest scan should finish and pack.
+local originalInventory = M.collectors.inventory
+local started, finished = 0, 0
+M.collectors.inventory = function(step)
+    started = started+1
+    local doc = originalInventory(function()
+        if started==1 then coroutine.yield() end
+        step()
+    end)
+    finished = finished+1
+    return doc
+end
+stack=10; event("BAG_UPDATE_DELAYED")
+frame.scripts.OnUpdate()
+assert(started==1 and finished==0)
+stack=11; event("BAG_UPDATE_DELAYED")
+stack=12; event("BAG_UPDATE_DELAYED")
+assert(M.sample(function() end).catalog.manifest.inventory.status=="updating")
+flush()
+assert(started==2 and finished==1, "obsolete inventory scan ran to completion")
+local changed, newCodes = firstInventoryPage()
+assert(changed~=packet and newCodes[1]==nil, "a new revision used an obsolete QR")
+emit("pickupburst",75)

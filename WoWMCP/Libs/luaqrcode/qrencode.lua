@@ -1073,7 +1073,6 @@ end
 local data_black = {[1]=1}
 local all_black = {[1]=1,[2]=1}
 local byte_chars, ones, adjacent, adjacent_high4 = {}, {}, {}, {}
-local prefixes = {[1]={}, [5]={}}
 for v=0,255 do
 	byte_chars[v] = string.char(v)
 	local bits = byte_bits[v]
@@ -1083,7 +1082,6 @@ for v=0,255 do
 	for i=1,7 do if sub(bits,i,i+1) == "11" then pairs = pairs+1 end end
 	adjacent[v] = pairs
 	adjacent_high4[v] = adjacent[floor(v/16)]
-	prefixes[1][v], prefixes[5][v] = sub(bits,1,1), sub(bits,1,5)
 end
 
 local function pack_planes(matrix, black, pause)
@@ -1096,14 +1094,14 @@ local function pack_planes(matrix, black, pause)
 			horizontal = horizontal*2 + (black[matrix[j][i]] or 0)
 			vertical = vertical*2 + (black[column[j]] or 0)
 			if j%8 == 0 then
-				rows[#rows+1], columns[#columns+1] = byte_chars[horizontal], byte_chars[vertical]
+				rows[#rows+1], columns[#columns+1] = horizontal, vertical
 				horizontal, vertical = 0, 0
 			end
 		end
-		rows[#rows+1], columns[#columns+1] = byte_chars[horizontal*padding], byte_chars[vertical*padding]
+		rows[#rows+1], columns[#columns+1] = horizontal*padding, vertical*padding
 		if pause and i%16 == 0 then pause() end
 	end
-	return {rows=concat(rows), columns=concat(columns)}
+	return {rows=rows, columns=columns}
 end
 
 local recent_layout, previous_layout
@@ -1128,42 +1126,83 @@ local function packed_mask(version, ec_level, mask, pause)
 	return pack_planes(template, all_black, pause)
 end
 
-local function line_penalty(lines, size, vertical)
-	local bits, score = concat(lines,"|"), 0
-	for run in bits:gmatch("11111+") do score = score+#run-2 end
-	for run in bits:gmatch("00000+") do score = score+#run-2 end
-	local start = 1
-	while true do
-		local pos = bits:find("1011101",start,true)
-		if not pos then break end
-		local offset = (pos-1)%(size+1)
-		-- Keep the reference encoder's vertical end boundary and count a
-		-- finder-like sequence with white margins on both sides only once.
-		if not vertical or offset+7 < size then
-			if (pos>=5 and sub(bits,pos-4,pos-1) == "0000") or
-				((not vertical or offset+11 < size) and sub(bits,pos+7,pos+10) == "0000") then
-				score = score+40
+-- Rules 1 and 3 depend only on the suffix of the line seen so far. Build
+-- byte transitions once, instead of allocating and searching bit strings for
+-- every line of every candidate. Each state is the longest relevant suffix.
+local function build_line_scorer(pause)
+	local states = {[""]={}}
+	local left, right, both = "00001011101", "10111010000", "000010111010000"
+	for _, pattern in ipairs({"00000", "11111", right, both}) do
+		for i=1,#pattern do
+			local prefix = sub(pattern,1,i)
+			states[prefix] = states[prefix] or {}
+		end
+	end
+	for prefix, state in pairs(states) do
+		for bit=0,1 do
+			local sequence = prefix .. bit
+			local five = bit==0 and "00000" or "11111"
+			local run = 0
+			if sub(sequence,-5)==five then run = sub(prefix,-5)==five and 1 or 3 end
+			-- A finder pattern with both white margins was already scored on the left.
+			local finder = sub(sequence,-11)==left or (sub(sequence,-11)==right and sub(sequence,-15)~=both)
+			local suffix = sequence
+			while not states[suffix] do suffix=sub(suffix,2) end
+			state[bit] = {nextState=states[suffix], run=run, score=run+(finder and 40 or 0)}
+		end
+	end
+	local function consume(state, value, width)
+		local score, vertical = 0, 0
+		local bits = byte_bits[value]
+		for i=1,width do
+			local edge = state[byte(bits,i)-48]
+			-- The reference excludes finder patterns ending on the final column
+			-- bit, but still counts that bit when scoring same-colour runs.
+			vertical = score+edge.run
+			score, state = score+edge.score, edge.nextState
+		end
+		return state, score, vertical
+	end
+	for _, state in pairs(states) do
+		state.nextByte, state.score = {}, {}
+		for v=0,255 do
+			state.nextByte[v], state.score[v] = consume(state,v,8)
+		end
+		state.rowEnd, state.columnEnd = {}, {}
+		for _, width in ipairs({1,5}) do
+			local rows, columns = {}, {}
+			state.rowEnd[width], state.columnEnd[width] = rows, columns
+			for v=0,255,2^(8-width) do
+				local _, horizontal, vertical = consume(state,v,width)
+				rows[v], columns[v] = horizontal, vertical
 			end
 		end
-		start = pos+1
+		if pause then pause() end
 	end
-	return score
+	for _, state in pairs(states) do state[0], state[1] = nil, nil end
+	return states[""]
 end
 
-local function packed_penalty(base, overlay, size, pause)
+local initial_line_state
+local function packed_penalty(base, overlay, size, pause, best)
 	local stride, pair_bytes = math.ceil(size/8), math.ceil((size-1)/8)
-	local last_bits = prefixes[size%8]
-	local rows, columns, row, column, above = {}, {}, {}, {}, {}
+	local tail = size%8
+	local above = {}
 	local dark, squares, index, lines_score = 0, 0, 0, 0
 	for line=1,size do
 		local previous_dark, previous_light = 0, 0
+		local row, column = initial_line_state, initial_line_state
 		for block=1,stride do
 			index = index+1
-			local r = xor_lookup[byte(base.rows,index)][byte(overlay.rows,index)]
-			local c = xor_lookup[byte(base.columns,index)][byte(overlay.columns,index)]
+			local r = xor_lookup[base.rows[index]][overlay.rows[index]]
+			local c = xor_lookup[base.columns[index]][overlay.columns[index]]
 			dark = dark+ones[r]
-			local bits = block == stride and last_bits or byte_bits
-			row[block], column[block] = bits[r], bits[c]
+			if block==stride then
+				lines_score = lines_score + row.rowEnd[tail][r] + column.columnEnd[tail][c]
+			else
+				lines_score = lines_score + row.score[r] + column.score[c]
+				row, column = row.nextByte[r], column.nextByte[c]
+			end
 			-- Rule 2: adjacent pairs of columns dark in both rows, or light
 			-- in both. Also count the pair straddling each byte boundary.
 			if line > 1 and line < size and block <= pair_bytes then
@@ -1179,17 +1218,17 @@ local function packed_penalty(base, overlay, size, pause)
 			end
 			above[block] = r
 		end
-		rows[#rows+1], columns[#columns+1] = concat(row), concat(column)
-		if line%16 == 0 or line == size then
-			lines_score = lines_score + line_penalty(rows,size,false) + line_penalty(columns,size,true)
-			rows, columns = {}, {}
+		if line%8 == 0 or line == size then
 			if pause then pause() end
+			-- All contributions are nonnegative, and earlier masks win ties.
+			if lines_score+squares*3 >= best then return best end
 		end
 	end
 	return squares*3 + lines_score + floor(abs(dark/(size*size)*100-50))*2
 end
 
 local function get_matrix_with_lowest_penalty(version,ec_level,data,pause,packed_output)
+	if not initial_line_state then initial_line_state = build_line_scorer(pause) end
 	local base = prepare_matrix_with_mask(version,ec_level,0,pause)
 	add_data_to_matrix(base,data,-1,pause)
 	local planes = pack_planes(base,data_black,pause)
@@ -1200,7 +1239,7 @@ local function get_matrix_with_lowest_penalty(version,ec_level,data,pause,packed
 		if not layout[mask] then
 			layout[mask] = packed_mask(version,ec_level,mask,pause)
 		end
-		local penalty = packed_penalty(planes,layout[mask],size,pause)
+		local penalty = packed_penalty(planes,layout[mask],size,pause,best_penalty)
 		if penalty < best_penalty then
 			best, best_penalty = mask, penalty
 		end
@@ -1209,7 +1248,7 @@ local function get_matrix_with_lowest_penalty(version,ec_level,data,pause,packed
 		-- The game renderer uses the winning rows directly, eight modules per byte.
 		local result, overlay = {}, layout[best].rows
 		for i=1,#planes.rows do
-			result[i] = byte_chars[xor_lookup[byte(planes.rows,i)][byte(overlay,i)]]
+			result[i] = byte_chars[xor_lookup[planes.rows[i]][overlay[i]]]
 			if pause and i%256 == 0 then pause() end
 		end
 		return {size=size, rows=concat(result)}
@@ -1286,6 +1325,7 @@ if testing then
 		convert_bitstring_to_bytes = convert_bitstring_to_bytes,
 		xor_lookup = xor_lookup,
 		calculate_penalty = calculate_penalty,
+		build_line_scorer = build_line_scorer,
 		get_matrix_and_penalty = get_matrix_and_penalty,
 	}
 end

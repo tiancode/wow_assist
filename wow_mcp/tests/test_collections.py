@@ -166,3 +166,8 @@ class CollectionTests(unittest.TestCase):
         rapid = [s["_test_detail"].section for s in self.phases["rapidquests"]]
         for i in range(len(rapid)-2):
             self.assertNotEqual(rapid[i:i+3], ["quests"]*3)
+
+    def test_pickup_burst_publishes_the_final_inventory(self):
+        cache, state = self.read_phase("pickupburst")
+        rows = cache.result("inventory", state, "饮水", 0, 10)["entries"]
+        self.assertEqual([row["count"] for row in rows], [12, 12])

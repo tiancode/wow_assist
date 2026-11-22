@@ -106,6 +106,21 @@ addon.nextDetailFrame = function()
         return addon.fixedFrame("Q",session,1,clock,"{}", "K",2,2,1)
     end
 end
+local detailEncodes, detailCache = 0, {}
+if arg[3]=="pagecache" then
+    -- Drive more distinct live packets than the old shared 64-entry cache.
+    local _, bitmap = addon.qrcode(string.rep("x",176),2,nil,nil,true)
+    local serial = 0
+    addon.liveFrames = function()
+        serial = serial+1
+        return {"live"..serial}, false
+    end
+    addon.nextDetailFrame = function() return "detail", detailCache, 1 end
+    addon.qrcode = function(message)
+        if message=="detail" then detailEncodes=detailEncodes+1 end
+        return true, bitmap
+    end
+end
 local function flush()
     for i = 1, 150 do
         if not events.scripts.OnUpdate then return end
@@ -124,6 +139,14 @@ local sizes = { small = 2, normal = 3, large = 4 }
 local size = sizes[arg[2]] or 2
 WoWMCPSettings = {enabled=true,modulePixels=size}
 login()
+if arg[3]=="pagecache" then
+    for i=1,400 do
+        -- Alternate resampling and transmitting detail slots within the live batch.
+        profileTime=profileTime+.52; ticker(); flush()
+    end
+    assert(detailEncodes==1 and detailCache[1], "stable detail QR was re-encoded or never sent")
+    return
+end
 assert(panel.visible and panel.x == 8/size and panel.y == -8/size)
 print = noop
 assert(panel.scale * GetPhysicalScreenSize() / UIParent.width == size)

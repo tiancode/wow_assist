@@ -8,27 +8,40 @@ local records, dirty = {}, {}
 local session, sessionHex, worker, working, limit
 local jobCursor, sectionCursor, pageCursor, serial = 1, 1, 1, 0
 local priorityQuestPage, priorityPagesSent = nil, 0
+local maxCachedDetailPages = 128 -- per section, for the current revision only
 local function checkpoint() if clock() >= limit then coroutine.yield() end end
 
 local function invalidate(section)
     dirty[section] = (dirty[section] or 0)+1
+    -- A suspended inventory scan owns only its unfinished document. Resume the
+    -- scheduler with the latest bag contents instead of finishing stale slots.
+    if working=="inventory" and section==working and worker and coroutine.status(worker)=="suspended" then
+        worker, working = nil, nil
+    end
 end
 
 local function build(section, generation)
     local old = records[section]
     local doc = M.collectors[section](checkpoint, old and old.rows)
+    if dirty[section] ~= generation then return end
     local data, codec, length, checksum = M.packDocument(doc, checkpoint)
     if dirty[section] ~= generation then return end
     assert(length <= 16*1024*1024, "清单过大")
-    local revision = old and old.meta.revision or 0
-    if not old or old.data ~= data or old.meta.codec ~= codec then
-        revision = revision+1
-        if section=="quests" then priorityQuestPage=1 end
-    end
-    local meta = {revision=revision, at=M.read(GetServerTime) or time(), count=#doc.entries, status=doc.status,
-                  parts=math.ceil(#data/M.frameChunk), codec=codec, length=length, checksum=checksum}
+    local observed = M.read(GetServerTime) or time()
     local retry = old and old.pendingItems and math.min(60,(old.retry or 2)*2) or 2
+    if old and old.data==data and old.meta.codec==codec then
+        -- The manifest dates the latest scan. The wire pages still describe
+        -- exactly the same revision and retain their original timestamp.
+        old.meta.at, old.retry = observed, retry
+        dirty[section] = nil
+        return
+    end
+    local revision = (old and old.meta.revision or 0)+1
+    if section=="quests" then priorityQuestPage=1 end
+    local meta = {revision=revision, at=observed, count=#doc.entries, status=doc.status,
+                  parts=math.ceil(#data/M.frameChunk), codec=codec, length=length, checksum=checksum}
     records[section] = {meta=meta, data=data, pendingItems=doc.info.pending_items, retry=retry,
+                        revisionAt=observed, packets={}, codes={},
                         rows=(section=="spells" or section=="quests") and doc.entries or nil}
     dirty[section] = nil
 end
@@ -138,8 +151,14 @@ local function available(key, skip)
 end
 
 local function detailPage(key, record, page)
-    local m = record.meta
-    return M.fixedFrame(kinds[key],session,m.revision,m.at,record.data,m.codec,m.length,m.checksum,page)
+    local packet = record.packets[page]
+    if not packet then
+        local m = record.meta
+        packet = M.fixedFrame(kinds[key],session,m.revision,record.revisionAt,record.data,m.codec,m.length,m.checksum,page)
+        if page>maxCachedDetailPages then return packet end
+        record.packets[page] = packet
+    end
+    return packet, record.codes, page
 end
 
 local function nextRegularDetail(skip)
@@ -162,10 +181,10 @@ end
 function M.nextDetailFrame()
     local quests = priorityQuestPage and available("quests")
     if not quests or priorityPagesSent>=2 then
-        local regular = nextRegularDetail(quests and "quests")
+        local regular, codes, page = nextRegularDetail(quests and "quests")
         if regular then
             priorityPagesSent=0
-            return regular
+            return regular, codes, page
         end
     end
     if quests then
