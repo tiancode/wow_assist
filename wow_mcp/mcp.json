@@ -1,0 +1,19 @@
+{
+  "mcpServers": {
+    "wow-infinite": {
+      "command": "/usr/bin/systemd-run",
+      "args": [
+        "--user",
+        "--quiet",
+        "--pipe",
+        "--wait",
+        "--collect",
+        "/home/tianshuai/Games/wow_assist/wow_mcp/.venv/bin/python",
+        "/home/tianshuai/Games/wow_assist/wow_mcp/server.py"
+      ],
+      "env": {
+        "XDG_RUNTIME_DIR": "/run/user/1000"
+      }
+    }
+  }
+}

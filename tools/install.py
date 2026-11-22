@@ -13,7 +13,7 @@ import tempfile
 
 CLIENT = Path('/home/tianshuai/Games/battlenet/drive_c/Program Files (x86)/World of Warcraft/_forever_')
 ADDONS = ['NaiMaAssist', 'GTFO', 'DBM-Core', 'DBM-GUI', 'DBM-StatusBarTimers', 'DBM-VPVEM', 'DBM-Party-Vanilla', 'DBM-Party-Forever']
-LOCAL_ADDONS = {'NaiMaAssist', 'TotemAdvisorForever'}
+LOCAL_ADDONS = {'NaiMaAssist', 'TotemAdvisorForever', 'WoWMCP'}
 
 
 def supports_forever(source):
@@ -118,5 +118,7 @@ if __name__ == '__main__':
     group.add_argument('--custom-only', dest='selected', action='store_const', const=['NaiMaAssist'], help='Update only NaiMaAssist')
     group.add_argument('--totems-only', dest='selected', action='store_const', const=['TotemAdvisorForever'],
                        help='Install only the Simple Totems recommendation companion')
+    group.add_argument('--mcp-only', dest='selected', action='store_const', const=['WoWMCP'],
+                       help='Install only the read-only WoW MCP state panel')
     args = parser.parse_args()
     install(Path(__file__).resolve().parents[1], CLIENT, args.selected or ADDONS)
