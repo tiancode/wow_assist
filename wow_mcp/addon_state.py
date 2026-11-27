@@ -40,6 +40,8 @@ def _inflate(data, length):
 
 
 def unpack_document(body, codec, length, checksum):
+    if codec not in (b"K", b"D"):
+        raise ValueError("不支持的二维码压缩编码。")
     if codec == b"D":
         body = _inflate(body, length)
     if len(body) != length or zlib.adler32(body) != checksum:
@@ -99,6 +101,7 @@ class LiveFrames:
     def __init__(self):
         self.session = self.key = self.last_key = self.last = None
         self.parts = {}
+        self.page_count = 0
         self.stamp = 0
         self.completed = 0.0
 
@@ -107,15 +110,18 @@ class LiveFrames:
             return False
         self.session, self.key, self.last_key, self.last, self.stamp = session, None, None, None, 0
         self.parts.clear()
+        self.page_count = 0
         self.completed = 0.0
         return True
 
     def add(self, f):
         key = (f.at, f.codec, f.length, f.checksum, f.wire_length)
-        if key == self.last_key or f.at < self.stamp or (self.key and f.at < self.key[0]):
+        expired = self.last is not None and time.monotonic() - self.completed > 8
+        if key == self.last_key or (not expired and (f.at < self.stamp or (self.key and f.at < self.key[0]))):
             return None
         if self.key != key:
             self.key = key
+            self.page_count = f.count
             self.parts.clear()
         if f.index in self.parts and self.parts[f.index] != f.data:
             self.parts.clear()
@@ -130,7 +136,7 @@ class LiveFrames:
                 or not isinstance(state.get("catalog"),dict) or state["catalog"].get("session")!=self.session):
             raise ValueError("实时快照身份或时间不符。")
         state.pop("at")
-        self.stamp, self.last_key = f.at, key
+        self.stamp, self.last_key, self.key = f.at, key, None
         self.completed = time.monotonic()
         self.last = {**state, "source":"WoWMCP", "observed_at":utc_time(f.at)}
         return self.last
@@ -139,12 +145,17 @@ class LiveFrames:
         if self.last and -5 <= now-self.stamp <= 8:
             return {**self.last, "age_seconds":round(now-self.stamp,1)}
 
+    def clock_skew(self, now):
+        if self.last and time.monotonic() - self.completed <= 8 and not (-5 <= now - self.stamp <= 8):
+            return round(now - self.stamp, 1)
+        return None
+
 
 def _bounds(image, positions):
     points = [p for pos in positions for p in (pos.top_left,pos.top_right,pos.bottom_left,pos.bottom_right)]
     left, right = min(p.x for p in points), max(p.x for p in points)
     top, bottom = min(p.y for p in points), max(p.y for p in points)
-    pad = max(20, (min(right-left,bottom-top)+3)//4)
+    pad = min(48, max(20, (min(right - left, bottom - top) + 7) // 8))
     return max(0,left-pad), max(0,top-pad), min(image.width,right+pad), min(image.height,bottom+pad)
 
 
@@ -154,7 +165,7 @@ def read_panel(image, now=None):
         raise ValueError("当前取帧范围内没有二维码。")
     groups = defaultdict(dict)
     for code in zxingcpp.read_barcodes(image.convert("L"), formats=zxingcpp.BarcodeFormat.QRCode,
-                                       try_invert=False):
+                                       try_invert=False, try_rotate=False):
         packet = code.bytes
         if code.valid and packet.startswith(FIXED_MAGIC):
             return Fragment.parse(packet), _bounds(image,[code.position])

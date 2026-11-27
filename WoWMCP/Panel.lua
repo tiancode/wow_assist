@@ -58,12 +58,17 @@ local function finishDrag()
     end
 end
 
+local frontCode, lastModulePixels, lastScale, frontShown = nil, nil, nil, false
+
 panel:SetScript("OnDragStart", function()
     moving = true
     panel:StartMoving()
 end)
 panel:SetScript("OnDragStop", finishDrag)
-panel:SetScript("OnHide", finishDrag)
+panel:SetScript("OnHide", function()
+    frontCode, frontShown = nil, false
+    finishDrag()
+end)
 
 -- Each entry in the atlas is eight black/white modules repeated on four scanlines.
 -- Sampling its middle rows keeps neighbouring patterns outside the texture coordinates.
@@ -117,11 +122,15 @@ local function prepare(code, checkpoint)
     return code.size + 2 * quiet, code.size + 2 * quiet
 end
 
-local function publish(width, height)
+local function desiredScale()
     local screenWidth = GetPhysicalScreenSize and GetPhysicalScreenSize()
     local scale = screenWidth and screenWidth > 0 and UIParent:GetWidth() / screenWidth
                   or 1 / UIParent:GetEffectiveScale()
-    scale = scale * WoWMCPSettings.modulePixels
+    return scale * WoWMCPSettings.modulePixels
+end
+
+local function publish(width, height, code)
+    local scale = desiredScale()
     if scale ~= panel:GetScale() then panel:SetScale(scale) end
     if width ~= panel:GetWidth() or height ~= panel:GetHeight() then panel:SetSize(width, height) end
     place()
@@ -129,68 +138,107 @@ local function publish(width, height)
     back:Show()
     front, back = back, front
     panel:Show()
+    frontCode = code
+    lastModulePixels = WoWMCPSettings.modulePixels
+    lastScale = scale
+    frontShown = true
 end
 
 local events = CreateFrame("Frame")
 local inWorld, worker = false, nil
 local clock = GetTimePreciseSec or function() return debugprofilestop() / 1000 end
 local deadline, lastPublish, lastSample, liveFrames, combat
-local liveIndex, replayIndex, highSinceDetail = 1,1,0
+local liveIndex, replayIndex, highSinceDetail, detailSentThisBatch = 1, 1, 0, false
 local liveCodes
+local timerToken, timerPending = 0, false
+local refresh
 local function checkpoint()
     if clock() >= deadline then coroutine.yield() end
+end
+
+local function scheduleNext(delay)
+    if not inWorld or not WoWMCPSettings or not WoWMCPSettings.enabled or timerPending then return end
+    timerPending = true
+    local token = timerToken
+    C_Timer.After(delay, function()
+        if token ~= timerToken then return end
+        timerPending = false
+        refresh()
+    end)
 end
 
 local function advance(_, elapsed)
     -- Spend about a tenth of a frame on the worker, with a small bound even
     -- when the client is in the background. The visible layer is immutable.
     deadline = clock() + math.max(.0015, math.min(.004, (elapsed or 1/60) * .1))
-    local ok, width, height = coroutine.resume(worker)
+    local ok, width, height, publishedCode = coroutine.resume(worker)
     if not ok or coroutine.status(worker) == "dead" then
         worker = nil
         events:SetScript("OnUpdate", nil)
-        if ok then publish(width, height); lastPublish=clock() else
-            panel:Hide()
+        if ok then
+            if width then publish(width, height, publishedCode) else place() end
+            lastPublish = clock()
+            scheduleNext(.12)
+        else
+            if not panel.IsShown or panel:IsShown() then panel:Hide() end
+            frontCode, frontShown = nil, false
             geterrorhandler()(tostring(width))
+            scheduleNext(.5)
         end
     end
 end
 
-local function refresh()
+function refresh()
     M.setCollectionActive(not not (inWorld and WoWMCPSettings and WoWMCPSettings.enabled))
     if not inWorld or not WoWMCPSettings or not WoWMCPSettings.enabled then
+        timerToken = timerToken + 1
+        timerPending = false
+        frontCode, frontShown = nil, false
         liveCodes = nil
-        worker, liveFrames, lastPublish, lastSample = nil,nil,nil,nil
-        liveIndex, replayIndex, highSinceDetail = 1,1,0
+        worker, liveFrames, lastPublish, lastSample = nil, nil, nil, nil
+        liveIndex, replayIndex, highSinceDetail, detailSentThisBatch = 1, 1, 0, false
         events:SetScript("OnUpdate", nil)
-        panel:Hide()
+        if not panel.IsShown or panel:IsShown() then panel:Hide() end
         return
     end
-    if worker or (lastPublish and clock()-lastPublish < .12) then return end
+    if worker then return end
+    if lastPublish then
+        local elapsed = clock() - lastPublish
+        if elapsed < .12 then
+            scheduleNext(math.max(.01, .12 - elapsed))
+            return
+        end
+    end
+    timerToken = timerToken + 1
+    timerPending = false
     worker = coroutine.create(function()
         local now = clock()
-        if not liveFrames or (liveIndex>#liveFrames and now-lastSample>=1) then
+        if not liveFrames or (liveIndex > #liveFrames and now - lastSample >= 1) then
             liveFrames, combat = M.liveFrames(checkpoint)
             liveCodes = {}
-            liveIndex, replayIndex, lastSample = 1,1,now
+            liveIndex, replayIndex, lastSample = 1, 1, now
+            detailSentThisBatch = false
         end
         local message, codes, page
-        if highSinceDetail >= (combat and 5 or 2) and liveIndex ~= 1 then
+        local threshold = (liveIndex > #liveFrames and detailSentThisBatch) and (combat and 3 or 1)
+                          or (combat and 5 or 2)
+        if highSinceDetail >= threshold and liveIndex ~= 1 then
             message, codes, page = M.nextDetailFrame()
         end
         if message then
             highSinceDetail = 0
+            detailSentThisBatch = true
         else
-            if liveIndex<=#liveFrames then
+            if liveIndex <= #liveFrames then
                 page = liveIndex
-                liveIndex = liveIndex+1
+                liveIndex = liveIndex + 1
             else
                 page = replayIndex
-                replayIndex = replayIndex%#liveFrames+1
+                replayIndex = replayIndex % #liveFrames + 1
             end
             message = liveFrames[page]
-            if page<=64 then codes = liveCodes end
-            highSinceDetail = highSinceDetail+1
+            if page <= 64 then codes = liveCodes end
+            highSinceDetail = highSinceDetail + 1
         end
         local code = codes and codes[page]
         if not code then
@@ -199,7 +247,13 @@ local function refresh()
             assert(ok, code)
             if codes then codes[page] = code end
         end
-        return prepare(code, checkpoint)
+        if code == frontCode and frontShown
+                and lastModulePixels == WoWMCPSettings.modulePixels
+                and desiredScale() == lastScale then
+            return nil
+        end
+        local width, height = prepare(code, checkpoint)
+        return width, height, code
     end)
     events:SetScript("OnUpdate", advance)
 end
@@ -215,6 +269,7 @@ events:SetScript("OnEvent", function(_, event, name)
         if WoWMCPSettings.enabled == nil then WoWMCPSettings.enabled = true end
         local pixels = WoWMCPSettings.modulePixels
         if pixels ~= 2 and pixels ~= 3 and pixels ~= 4 then WoWMCPSettings.modulePixels = 2 end
+        if inWorld then refresh() end
     elseif event == "PLAYER_LOGOUT" then
         finishDrag()
     else
@@ -222,15 +277,14 @@ events:SetScript("OnEvent", function(_, event, name)
         refresh()
     end
 end)
-C_Timer.NewTicker(.08, refresh)
 SLASH_WOWMCPSHARE1 = "/wowmcp"
 SlashCmdList.WOWMCPSHARE = function(message)
     if not WoWMCPSettings then return end
-    local cmd = message:lower():match("^%s*(.-)%s*$")
+    local cmd = (message or ""):lower():match("^%s*(.-)%s*$")
     if cmd == "on" or cmd == "off" then WoWMCPSettings.enabled = cmd == "on" end
     local sizes = { small = 2, normal = 3, large = 4 }
     local size = sizes[cmd:match("^size%s+(%a+)$")]
-    if size then WoWMCPSettings.modulePixels = size; lastPublish=nil end
+    if size then WoWMCPSettings.modulePixels = size; frontCode = nil; lastPublish = nil end
     refresh()
     print("WoW MCP 实时共享" .. (WoWMCPSettings.enabled and "已开启" or "已关闭")
           .. "。左键拖动二维码，/wowmcp size small、normal 或 large 调整大小，/wowmcp on 或 off 切换共享。")

@@ -2,7 +2,7 @@
 # requires-python = ">=3.11"
 # dependencies = ["mcp>=2.3,<3", "pillow>=10.4", "zxing-cpp>=2.3,<4", "python-xlib>=0.33; sys_platform == 'linux'"]
 # ///
-"""Read-only WoW Forever tools for an existing MCP harness. Transport: stdio."""
+"""Read-only WoW Forever tools, with a stdio entry point."""
 import asyncio
 import base64
 from contextlib import closing, contextmanager
@@ -21,11 +21,11 @@ from pydantic import Field, StringConstraints
 
 from addon_state import Fragment, LiveFrames, decode_state, read_panel
 from catalog import CatalogCache
-from game_files import client_dir, file_info, log_file, recent_events, saved_frame, screenshot_file
+from game_files import client_dir, file_info, log_file, recent_events, saved_frame, screenshot_file, utc_time
 from game_window import WindowCapture, live_frame
 
 
-server = MCPServer("wow-infinite", version="2.3.2", instructions=(
+server = MCPServer("wow-infinite", version="2.3.4", instructions=(
     "为玩《魔兽世界：无限》的玩家提供只读查询。角色、位置、目标、战斗和追踪任务优先用 wow_player_state。"
     "本人蓝量、图腾和队伍也在实时快照中。完整任务、物品、技能、配方和商人用 wow_collection，"
     "synchronizing 表示还在收集同一版分片。需要看界面时用 wow_screenshot。区分实时窗口、旧截图、日志和公开资料。"
@@ -34,9 +34,11 @@ server = MCPServer("wow-infinite", version="2.3.2", instructions=(
 LOCAL = ToolAnnotations(read_only_hint=True, open_world_hint=False)
 PUBLIC = ToolAnnotations(read_only_hint=True, open_world_hint=True)
 DATABASE = "https://wuxianwow.com/mcp"
+GUIDE_TIMEOUT_SECONDS = 18
 Keyword = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
 SearchLimit = Annotated[int, Field(ge=1, le=20)]
 _panel_box = None
+_last_crop_bytes = None
 _capture_lock = Lock()
 _fixed_capture_finished = None
 _catalog = CatalogCache()
@@ -44,22 +46,60 @@ _live_frames = LiveFrames()
 _sampling = False
 _sample_error = None
 _sample_state = None
+_wake = Event()
+_last_activity = 0.0
+_consecutive_errors = 0
+_guide_lock = None
+_guide_loop = None
+_guide_client = None
+_guide_close = None
+_guide_task = None
+
+
+def _wait_interruptible(stop, delay):
+    if _wake.is_set():
+        _wake.clear()
+        return
+    if delay <= 0.1:
+        stop.wait(delay)
+        _wake.clear()
+        return
+    deadline = time.monotonic() + delay
+    while not stop.is_set():
+        if _wake.is_set():
+            _wake.clear()
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        stop.wait(min(0.05, remaining))
 
 
 def _sample_loop(stop):
-    global _sample_error, _sample_state
+    global _sample_error, _sample_state, _consecutive_errors
     with closing(WindowCapture()) as capture:
         while not stop.is_set():
             with _capture_lock:
                 try:
+                    started = time.monotonic()
                     _sample_state = _capture_state(capture.read)
                     _sample_error = None
-                    delay = .065
+                    _consecutive_errors = 0
+                    interval = 0.065
+                    age = _sample_state.get("age_seconds") if _sample_state else None
+                    if started - _last_activity > 15 and age is not None and age < 4 and _catalog.is_synced():
+                        # Each QR stays visible for at least 120 ms. A multipart live
+                        # snapshot must be read before the next revision replaces it.
+                        interval = 0.09 if _live_frames.page_count > 1 else 0.5
+                    delay = max(0, interval - (time.monotonic() - started))
                 except (OSError, ValueError) as exc:
-                    _sample_state = None
-                    _sample_error = str(exc)
-                    delay = 1
-            stop.wait(delay)
+                    _consecutive_errors += 1
+                    cached = _live_frames.current(time.time()) if _live_frames.session else None
+                    if cached is None or _consecutive_errors >= 3:
+                        _sample_state = None
+                        _sample_error = str(exc)
+                    delay = min(4.0, 0.25 * (2 ** min(_consecutive_errors - 1, 4)))
+            _wait_interruptible(stop, delay)
 
 @server.tool(annotations=LOCAL)
 def wow_status() -> dict[str, Any]:
@@ -89,20 +129,38 @@ def wow_screenshot(source: Literal["live", "saved"] = "live") -> CallToolResult:
 
 
 def _capture_state(capture=None):
-    global _panel_box
+    global _panel_box, _last_crop_bytes
     if capture is None:
         capture = live_frame
     state = None
+    crop_bytes = None
     if _panel_box is not None:
         _, crop = capture(box=_panel_box)
-        try:
-            state = decode_state(crop)
-        except ValueError:
-            pass  # Rediscover after movement or a change in the symbol dimensions.
+        if _sampling and _live_frames.session is not None:
+            raw_bytes = crop.tobytes()
+            if raw_bytes == _last_crop_bytes:
+                return _live_frames.current(time.time())
+            try:
+                state = decode_state(crop)
+                crop_bytes = raw_bytes
+            except ValueError:
+                _last_crop_bytes = None
+        else:
+            _last_crop_bytes = None
+            try:
+                state = decode_state(crop)
+            except ValueError:
+                pass  # Rediscover after movement or a change in the symbol dimensions.
     if state is None:
+        _last_crop_bytes = None
         _, frame = capture()
-        state, _panel_box = read_panel(frame)
-    if isinstance(state,Fragment):
+        try:
+            state, _panel_box = read_panel(frame)
+        except ValueError:
+            _panel_box = None
+            raise
+    if isinstance(state, Fragment):
+        _last_crop_bytes = None
         if _live_frames.switch(state.session):
             _catalog.observe(None)
         if state.section == "live":
@@ -117,7 +175,9 @@ def _capture_state(capture=None):
                 _catalog.accept_fixed(state)
             except ValueError:
                 pass  # The low-priority section records its retry reason; live data is independent.
+        _last_crop_bytes = crop_bytes
         return _live_frames.current(time.time())
+    _last_crop_bytes = None
     _live_frames.switch(None)
     directory = state.pop("catalog", None)
     try:
@@ -152,15 +212,25 @@ def _state_poll():
 @server.tool(annotations=LOCAL)
 def wow_player_state() -> dict[str, Any]:
     """读取当前角色、法力、四系图腾、目标、区域、战斗、队伍与减益及追踪任务摘要。缺少的字段为未知。"""
+    global _last_activity
     started = time.monotonic()
-    deadline = started+9
+    _last_activity = started
+    _wake.set()
+    deadline = started + 9
     try:
         while True:
             with _state_poll() as state:
-                recent = _sampling or not _live_frames.session or _live_frames.completed >= started-1
+                recent = _sampling or not _live_frames.session or _live_frames.completed >= started - 1
             if state is not None and recent:
                 return state
             if time.monotonic() >= deadline:
+                with _capture_lock:
+                    skew = _live_frames.clock_skew(time.time())
+                    stamp = _live_frames.stamp
+                if skew is not None:
+                    raise ValueError(
+                        f"游戏时间与本机时钟相差 {skew:+.1f} 秒（快照时间 {utc_time(stamp)}），请校准系统时间或重载插件。"
+                    )
                 raise ValueError("实时快照暂未收齐或已过期，请保持二维码可见后重试。")
             time.sleep(.065)
     except (OSError, ValueError) as exc:
@@ -174,7 +244,10 @@ def wow_collection(section: Literal["group", "totems", "quests", "inventory", "e
                    wait_seconds: Annotated[int, Field(ge=0, le=45)] = 15) -> dict[str, Any]:
     """查询玩家自己的完整清单，可按中文名、物品或技能 ID 过滤及分页。spells 附本次公开冷却，
     professions 附专业与配方材料，merchant 仅指当前商人。未收齐分片时返回进度，可在同一连接继续查询。"""
+    global _last_activity
     started = time.monotonic()
+    _last_activity = started
+    _wake.set()
     deadline = started + wait_seconds
     try:
         while True:
@@ -205,11 +278,101 @@ def wow_recent_combat(limit: Annotated[int, Field(ge=1, le=100)] = 20,
         raise ToolError(str(exc)) from exc
 
 
-async def guide_query(tool: str, arguments: dict) -> CallToolResult:
+def _guide_state_lock():
+    global _guide_lock, _guide_loop, _guide_client, _guide_close, _guide_task
+    loop = asyncio.get_running_loop()
+    if _guide_loop is not loop:
+        _guide_loop = loop
+        _guide_lock = asyncio.Lock()
+        _guide_client = _guide_close = _guide_task = None
+    return _guide_lock
+
+
+async def _guide_owner(ready, close_event):
     try:
-        async with asyncio.timeout(18):
-            async with Client(DATABASE, read_timeout_seconds=12) as guide:
-                result = await guide.call_tool(tool, arguments)
+        async with Client(DATABASE, read_timeout_seconds=12) as guide:
+            if not ready.done():
+                ready.set_result(guide)
+            await close_event.wait()
+    except Exception as exc:
+        if not ready.done():
+            ready.set_exception(exc)
+    except BaseException as exc:
+        if not ready.done():
+            ready.set_exception(exc)
+        raise
+
+
+def _discard_guide():
+    global _guide_client, _guide_close, _guide_task
+    task, close_event = _guide_task, _guide_close
+    _guide_client = _guide_close = _guide_task = None
+    if close_event is not None:
+        close_event.set()
+    if task is not None and not task.done():
+        task.cancel()
+
+
+async def _close_guide():
+    global _guide_client, _guide_close, _guide_task
+    task, close_event = _guide_task, _guide_close
+    _guide_client = _guide_close = _guide_task = None
+    if close_event is not None:
+        close_event.set()
+    if task is not None:
+        try:
+            await asyncio.wait_for(task, timeout=2)
+        except TimeoutError:
+            task.cancel()
+        except asyncio.CancelledError:
+            task.cancel()
+            current = asyncio.current_task()
+            if current is not None and current.cancelling():
+                raise
+        except Exception:
+            pass
+
+
+async def _open_guide():
+    global _guide_client, _guide_close, _guide_task
+    if _guide_client is not None and _guide_task is not None and not _guide_task.done():
+        return _guide_client
+    await _close_guide()
+    loop = asyncio.get_running_loop()
+    ready = loop.create_future()
+    close_event = asyncio.Event()
+    task = asyncio.create_task(_guide_owner(ready, close_event))
+    try:
+        guide = await ready
+    except BaseException:
+        close_event.set()
+        if not task.done():
+            task.cancel()
+        raise
+    _guide_client, _guide_close, _guide_task = guide, close_event, task
+    return guide
+
+
+async def guide_query(tool: str, arguments: dict) -> CallToolResult:
+    lock = _guide_state_lock()
+    try:
+        async with asyncio.timeout(GUIDE_TIMEOUT_SECONDS), lock:
+            try:
+                for attempt in range(2):
+                    try:
+                        guide = await _open_guide()
+                        result = await guide.call_tool(tool, arguments)
+                        break
+                    except Exception:
+                        await _close_guide()
+                        if attempt:
+                            raise
+            except asyncio.CancelledError:
+                # Only the caller that acquired the lock owns the active connection.
+                _discard_guide()
+                raise
+    except TimeoutError as exc:
+        raise ToolError("无限图鉴查询超时（含排队时间），请稍后重试。") from exc
     except Exception as exc:
         raise ToolError("无限图鉴当前无法完成查询。请稍后重试。https://wuxianwow.com/ai") from exc
     return CallToolResult(content=[*result.content, TextContent(text="资料来源：https://wuxianwow.com")],
@@ -244,13 +407,21 @@ async def wow_lore(query: Keyword, limit: SearchLimit = 4) -> CallToolResult:
     return await guide_query("lore_search", {"query": query, "limit": limit})
 
 
-if __name__ == "__main__":
+@contextmanager
+def sampling_runtime():
+    global _sampling
     _sampling = True
     stop = Event()
     reader = Thread(target=_sample_loop, args=(stop,), name="wow-qr-reader", daemon=True)
     reader.start()
     try:
-        server.run(transport="stdio")
+        yield
     finally:
         stop.set()
         reader.join(timeout=2)
+        _sampling = False
+
+
+if __name__ == "__main__":
+    with sampling_runtime():
+        server.run(transport="stdio")

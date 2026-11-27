@@ -1,6 +1,7 @@
 /.codex/
 /.aws/
 /backups/
+/data/
 /downloads/
 /staging/
 /install-manifest.json

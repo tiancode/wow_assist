@@ -51,7 +51,10 @@ def screenshot_file():
 def file_info(path):
     if not path:
         return None
-    info = path.stat()
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return None
     return {"file": path.name, "modified_at": utc_time(info.st_mtime), "bytes": info.st_size}
 
 
@@ -76,6 +79,41 @@ LOG_LINE = re.compile(r"^(\d{1,2}/\d{1,2}(?:/\d{2,4})?\s+\d{1,2}:\d{2}:\d{2}"
 UNIT_EVENTS = {"UNIT_DIED", "UNIT_DESTROYED", "UNIT_DISSIPATES", "PARTY_KILL", "ENVIRONMENTAL_DAMAGE"}
 EXTRA_SPELL_EVENTS = {"SPELL_INTERRUPT", "SPELL_DISPEL", "SPELL_DISPEL_FAILED", "SPELL_STOLEN",
                       "SPELL_AURA_BROKEN_SPELL"}
+DAMAGE_EVENTS = {"SPELL_DAMAGE", "SPELL_PERIODIC_DAMAGE", "RANGE_DAMAGE", "DAMAGE_SHIELD", "DAMAGE_SPLIT",
+                 "SWING_DAMAGE"}
+HEAL_EVENTS = {"SPELL_HEAL", "SPELL_PERIODIC_HEAL"}
+MISS_EVENTS = {"SPELL_MISSED", "SPELL_PERIODIC_MISSED", "RANGE_MISSED", "SWING_MISSED"}
+
+
+def _is_float_token(raw):
+    if "." not in raw:
+        return False
+    whole, _, frac = raw.partition(".")
+    if whole.startswith("-"):
+        whole = whole[1:]
+    return bool(whole) and bool(frac) and whole.isascii() and whole.isdigit() and frac.isascii() and frac.isdigit()
+
+
+def _payload_offset(fields, base):
+    """Return (offset, has_advanced_block) past the optional 17-19 field advanced unit block."""
+    if len(fields) > base + 15 and (
+            fields[base] == "0000000000000000"
+            or fields[base].startswith(("Player-", "Creature-", "Pet-", "Vehicle-", "GameObject-"))):
+        # All modern WoW versions end the advanced block with: posX, posY, uiMapID, facing, level.
+        for i in range(base + 11, min(len(fields) - 4, base + 20)):
+            if (_is_float_token(fields[i]) and _is_float_token(fields[i + 1])
+                    and _parse_int(fields, i + 2) is not None and _is_float_token(fields[i + 3])):
+                return i + 5, True
+        return base + 17, True
+    return base, False
+
+
+def _parse_int(fields, index):
+    if index >= len(fields):
+        return None
+    raw = fields[index]
+    digits = raw[1:] if raw.startswith("-") else raw
+    return int(raw) if digits.isascii() and digits.isdigit() else None
 
 
 def combat_event(line):
@@ -102,6 +140,41 @@ def combat_event(line):
         event.update(spell_id=int(fields[9]), spell=fields[10])
     if kind in EXTRA_SPELL_EVENTS and len(fields) > 13 and fields[12].isdigit():
         event.update(extra_spell_id=int(fields[12]), extra_spell=fields[13])
+    if kind in DAMAGE_EVENTS:
+        off, advanced = _payload_offset(fields, 9 if kind == "SWING_DAMAGE" else 12)
+        has_base = advanced and len(fields) - off >= 10
+        amount = _parse_int(fields, off)
+        if amount is not None and amount >= 0:
+            event["amount"] = amount
+        overkill = _parse_int(fields, off + (2 if has_base else 1))
+        if overkill is not None and overkill > 0:
+            event["overkill"] = overkill
+        crit_idx = off + (7 if has_base else 6)
+        if len(fields) > crit_idx and fields[crit_idx] == "1":
+            event["critical"] = True
+    elif kind in HEAL_EVENTS:
+        off, advanced = _payload_offset(fields, 12)
+        has_base = advanced and len(fields) - off >= 5
+        amount = _parse_int(fields, off)
+        if amount is not None and amount >= 0:
+            event["amount"] = amount
+        overhealing = _parse_int(fields, off + (2 if has_base else 1))
+        if overhealing is not None and overhealing > 0:
+            event["overhealing"] = overhealing
+        crit_idx = off + (4 if has_base else 3)
+        if len(fields) > crit_idx and fields[crit_idx] == "1":
+            event["critical"] = True
+    elif kind in MISS_EVENTS:
+        idx = 9 if kind == "SWING_MISSED" else 12
+        if len(fields) > idx and fields[idx] not in {"", "nil"}:
+            event["miss_type"] = fields[idx]
+    elif kind == "ENVIRONMENTAL_DAMAGE":
+        off, _ = _payload_offset(fields, 9)
+        if len(fields) > off and fields[off] not in {"", "nil"}:
+            event["environmental_type"] = fields[off]
+        amount = _parse_int(fields, off + 1)
+        if amount is not None and amount >= 0:
+            event["amount"] = amount
     return event
 
 

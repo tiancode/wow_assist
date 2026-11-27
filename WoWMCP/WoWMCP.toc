@@ -1,7 +1,7 @@
 ## Interface: 16001
 ## Title: 魔兽查询助手 | WoW MCP
 ## Notes: 将本角色可读取的状态和追踪任务显示在实时共享面板上，供本机 MCP 查询。
-## Version: 2.3.3
+## Version: 2.3.4
 ## SavedVariablesPerCharacter: WoWMCPSettings
 ## DefaultState: enabled
 ## IconTexture: Interface\Icons\INV_Misc_Spyglass_03

@@ -26,7 +26,13 @@ C_QuestLog = {
         { finished = true, text = "已完成" }, { finished = false, text = objective }
     } end,
 }
-local events, ticker, panel, textures = nil, nil, nil, {}
+local events, panel, textures = nil, nil, {}
+local pendingTimer, timersScheduled = nil, 0
+local function ticker()
+    local fn = pendingTimer
+    pendingTimer = nil
+    if fn then fn() end
+end
 local noop = function() end
 local profileTime, profileStep, writes = 0, .00002, 0
 function GetTimePreciseSec() profileTime = profileTime + profileStep; return profileTime end
@@ -36,7 +42,13 @@ UIParent = { width = 1920, height = 1080, GetWidth = function(p) return p.width 
              GetLeft = function() return 0 end, GetTop = function(p) return p.height end }
 function GetPhysicalScreenSize() return 3840, 2160 end
 SlashCmdList = {}
-C_Timer = { NewTicker = function(interval, fn) assert(interval == .08); ticker = fn end }
+C_Timer = {
+    After = function(delay, fn)
+        assert(type(delay) == "number" and delay > 0, "invalid C_Timer.After delay")
+        timersScheduled = timersScheduled + 1
+        pendingTimer = fn
+    end,
+}
 function CreateFrame(_, name, parent)
     local frame = { scripts = {}, SetFrameStrata = noop, RegisterEvent = noop, ClearAllPoints = noop, SetAllPoints = noop }
     function frame:SetScript(script, callback) self.scripts[script] = callback end
@@ -69,6 +81,7 @@ function CreateFrame(_, name, parent)
         end
     end
     function frame:Show() self.visible = true end
+    function frame:IsShown() return not not self.visible end
     function frame:CreateTexture(_, layer)
         local tex = { SetAllPoints = noop, layer = self }
         function tex:Show() self.visible = true end
@@ -120,6 +133,9 @@ if arg[3]=="pagecache" then
         if message=="detail" then detailEncodes=detailEncodes+1 end
         return true, bitmap
     end
+elseif arg[3]=="dedup" then
+    local single = addon.fixedFrame("L", session, clock, clock, "{}", "K", 2, 1, 1)
+    addon.liveFrames = function() return {single}, false end
 end
 local function flush()
     for i = 1, 150 do
@@ -129,7 +145,7 @@ local function flush()
     error("QR generation did not finish")
 end
 local function login()
-    textures = {}
+    textures, pendingTimer = {}, nil
     assert(loadfile("WoWMCP/Panel.lua"))("WoWMCP", addon)
     events.scripts.OnEvent(nil, "ADDON_LOADED", "WoWMCP")
     events.scripts.OnEvent(nil, "PLAYER_ENTERING_WORLD")
@@ -145,6 +161,27 @@ if arg[3]=="pagecache" then
         profileTime=profileTime+.52; ticker(); flush()
     end
     assert(detailEncodes==1 and detailCache[1], "stable detail QR was re-encoded or never sent")
+    return
+elseif arg[3]=="dedup" then
+    print = noop
+    assert(panel.visible and panel:IsShown())
+    local afterFirst = writes
+    assert(afterFirst > 0)
+    for i = 1, 3 do
+        profileTime = profileTime + .2
+        assert(pendingTimer ~= nil, "active panel did not schedule next refresh")
+        ticker(); flush()
+        assert(writes == afterFirst, "identical live replay rewrote textures")
+    end
+    SlashCmdList.WOWMCPSHARE("size normal")
+    flush()
+    assert(writes > afterFirst, "size change did not redraw panel")
+    assert(panel.scale * GetPhysicalScreenSize() / UIParent.width == 3)
+    local beforeOff = timersScheduled
+    SlashCmdList.WOWMCPSHARE("off")
+    assert(timersScheduled == beforeOff, "disabled panel scheduled a timer")
+    ticker()
+    assert(pendingTimer == nil and timersScheduled == beforeOff and not panel.visible and not panel:IsShown())
     return
 end
 assert(panel.visible and panel.x == 8/size and panel.y == -8/size)
@@ -200,6 +237,7 @@ end
 if arg[3] == "long" then return end
 panel.scripts.OnDragStart(panel)
 panel.x, panel.y = 800, -370
+profileTime = profileTime + .25
 ticker()
 flush()
 panel.scripts.OnDragStop(panel)
@@ -209,16 +247,22 @@ login()
 assert(math.abs(panel.x - x) <= 0.5 and math.abs(panel.y - y) <= 0.5, "drag position lost on reload")
 panel.scripts.OnDragStart(panel)
 panel.x, panel.y = 99999, -99999
+local beforeOff = timersScheduled
 SlashCmdList.WOWMCPSHARE("off")
+assert(timersScheduled == beforeOff, "disabled panel scheduled a timer")
 ticker()
-assert(not panel.visible and not panel.moving)
+assert(pendingTimer == nil and timersScheduled == beforeOff, "stale timer rescheduled while off")
+assert(not panel.visible and not panel:IsShown() and not panel.moving)
 assert(WoWMCPSettings.position.x == 1 and WoWMCPSettings.position.y == 1, "edge not clamped")
 UIParent.width, UIParent.height = 1280, 720
 SlashCmdList.WOWMCPSHARE("on")
 flush()
-assert(panel.visible)
+assert(panel.visible and panel:IsShown())
 assert(math.abs(panel.x - (UIParent.width / panel.scale - panel.width)) <= 0.5)
 assert(math.abs(panel.y + (UIParent.height / panel.scale - panel.height)) <= 0.5)
+local beforeLeave = timersScheduled
 events.scripts.OnEvent(nil, "PLAYER_LEAVING_WORLD")
+assert(timersScheduled == beforeLeave, "PLAYER_LEAVING_WORLD scheduled a timer")
 ticker()
-assert(not panel.visible)
+assert(pendingTimer == nil and timersScheduled == beforeLeave, "stale timer rescheduled after leaving world")
+assert(not panel.visible and not panel:IsShown())

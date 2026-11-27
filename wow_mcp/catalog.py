@@ -133,6 +133,22 @@ class CatalogCache:
                 entry["retry_reason"] = str(exc)
                 raise
 
+    def is_synced(self):
+        if not self.session or not self.manifest:
+            return False
+        for section in SECTIONS:
+            meta = self.manifest.get(section)
+            if not isinstance(meta, dict) or meta.get("status") == "updating":
+                return False
+            if section == "merchant" and meta.get("status") == "closed" and meta.get("count") == 0:
+                continue
+            if meta.get("status") == "unavailable" and not meta.get("parts"):
+                continue
+            entry = self.sections.get(section)
+            if not entry or entry["doc"] is None:
+                return False
+        return True
+
     def result(self, section, state, query, offset, limit):
         result = {"section": section, "verified_at": state["observed_at"]}
         if section in ("group", "totems"):
@@ -170,11 +186,14 @@ class CatalogCache:
             if section == "professions" and doc["info"].get("unvisited"):
                 result["hint"] = "打开尚未采样的本角色专业页，等待配方加载。每个专业保留自己的采样时间。"
             if section == "spells":
-                rows = _with_cooldowns(rows, meta["revision"], state.get("cooldowns", {}))
+                cooldowns = state.get("cooldowns") or {}
+                rows = _with_cooldowns(rows, meta["revision"], cooldowns)
                 result["cooldowns_observed_at"] = state["observed_at"]
+                if isinstance(cooldowns, dict) and cooldowns.get("gcd") is not None:
+                    result["gcd"] = cooldowns["gcd"]
         result["total"] = len(rows)
-        if query:
-            needle = query.strip().casefold()
+        needle = query.strip().casefold()
+        if needle:
             rows = [row for row in rows if _matches(row, needle)]
         result.update(matched=len(rows), offset=offset, entries=rows[offset:offset+limit])
         if offset + limit < len(rows):
@@ -183,6 +202,8 @@ class CatalogCache:
 
 
 def _matches(value, needle, key=""):
+    if key == "item_string":
+        return False
     if isinstance(value, dict):
         return any(_matches(v, needle, k) for k, v in value.items())
     if isinstance(value, list):
@@ -198,7 +219,7 @@ def _with_cooldowns(rows, revision, cd):
     if known:
         for group in cd.get("groups", []):
             value = {k: v for k, v in group.items() if k != "ids"}
-            for spell_id in group["ids"]:
+            for spell_id in group.get("ids", ()):
                 by_id[spell_id] = value
     result = []
     for row in rows:

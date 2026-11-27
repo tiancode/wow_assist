@@ -29,11 +29,18 @@ def _is_game_window(window, atoms):
     pid = window.get_full_property(atoms["_NET_WM_PID"], Xatom.CARDINAL)
     if pid is None or len(pid.value) != 1:
         return False
+    proc = Path("/proc") / str(int(pid.value[0]))
     try:
-        name = (Path("/proc") / str(int(pid.value[0])) / "comm").read_text().strip().casefold()
-        return name in WOW_CLASSES
+        if (proc / "comm").read_text(encoding="utf-8", errors="replace").strip().casefold() in WOW_CLASSES:
+            return True
+        args = [arg for arg in (proc / "cmdline").read_bytes().decode("utf-8", "replace").split("\0") if arg]
     except OSError:
         return False
+    for i, arg in enumerate(args):
+        base = os.path.basename(arg.replace("\\", "/")).casefold()
+        if (i == 0 or base.endswith(".exe")) and base in WOW_CLASSES:
+            return True
+    return False
 
 
 def _find_window(connection, atoms, watch):
@@ -42,7 +49,13 @@ def _find_window(connection, atoms, watch):
     root = connection.screen().root
     chosen = os.environ.get("WOW_WINDOW_ID")
     if chosen:
-        candidates = [connection.create_resource_object("window", int(chosen, 0))]
+        try:
+            window_id = int(chosen, 0)
+        except ValueError as exc:
+            raise ValueError("WOW_WINDOW_ID 必须是有效的窗口编号（例如 0x123456）。") from exc
+        if not 0 < window_id < (1 << 32):
+            raise ValueError("WOW_WINDOW_ID 必须是有效的窗口编号（例如 0x123456）。")
+        candidates = [connection.create_resource_object("window", window_id)]
     else:
         listed = root.get_full_property(atoms["_NET_CLIENT_LIST"], Xatom.WINDOW)
         candidates = ([connection.create_resource_object("window", wid) for wid in listed.value]
@@ -50,10 +63,10 @@ def _find_window(connection, atoms, watch):
     matches = []
     for window in candidates:
         try:
-            if watch:
-                window.change_attributes(event_mask=X.PropertyChangeMask | X.StructureNotifyMask,
-                                         onerror=error.CatchError(error.BadWindow))
             if _is_game_window(window, atoms):
+                if watch:
+                    window.change_attributes(event_mask=X.PropertyChangeMask | X.StructureNotifyMask,
+                                             onerror=error.CatchError(error.BadWindow))
                 matches.append(window)
         except error.BadWindow:
             continue
@@ -65,7 +78,7 @@ def _find_window(connection, atoms, watch):
     return matches[0]
 
 
-def _read_surface(connection, window, box=None):
+def _read_surface(connection, window, box=None, visual_id=None):
     from Xlib import X, error
 
     check = error.CatchError()
@@ -76,6 +89,7 @@ def _read_surface(connection, window, box=None):
     try:
         geom = pixmap.get_geometry()
         left, top, right, bottom = box or (0, 0, geom.width, geom.height)
+        left, top = max(0, left), max(0, top)
         width, height = min(right, geom.width) - left, min(bottom, geom.height) - top
         if box and (width <= 0 or height <= 0):
             # A cached position can be outside the window after a resolution change.
@@ -84,7 +98,8 @@ def _read_surface(connection, window, box=None):
             raise ValueError("无法读取这个尺寸的游戏窗口。")
         server = connection.display.info
         fmt = next((f for f in server.pixmap_formats if f.depth == geom.depth), None)
-        visual_id = window.get_attributes().visual
+        if visual_id is None:
+            visual_id = window.get_attributes().visual
         visual = next((v for d in connection.screen().allowed_depths for v in d.visuals
                        if v.visual_id == visual_id), None)
         if not fmt or fmt.bits_per_pixel not in (24, 32) or not visual or (
@@ -134,7 +149,7 @@ class WindowCapture:
 
     def __init__(self, watch=True):
         self.watch = watch
-        self.connection = self.window = None
+        self.connection = self.window = self._visual_id = None
 
     def close(self):
         if self.connection is None:
@@ -145,7 +160,7 @@ class WindowCapture:
         except (ConnectionClosedError, OSError):
             pass
         finally:
-            self.connection = self.window = None
+            self.connection = self.window = self._visual_id = None
 
     def _selection_changed(self):
         from Xlib import X
@@ -154,7 +169,9 @@ class WindowCapture:
             event = self.connection.next_event()
             if event.type in (X.CreateNotify, X.DestroyNotify, X.MapNotify, X.UnmapNotify, X.ReparentNotify):
                 changed = True
-            elif event.type == X.PropertyNotify and event.atom in self.watched_atoms:
+            elif event.type == X.PropertyNotify and (
+                    event.atom == self.atoms["_NET_CLIENT_LIST"]
+                    or (getattr(event, "window", None) in (None, self.window) and event.atom in self.watched_atoms)):
                 changed = True
         return changed
 
@@ -177,18 +194,25 @@ class WindowCapture:
                               ("_NET_WM_NAME", "_NET_WM_PID", "_NET_CLIENT_LIST")}
                 if self.watch:
                     self.watched_atoms = {*self.atoms.values(), Xatom.WM_NAME, Xatom.WM_CLASS}
-                    self.connection.screen().root.change_attributes(event_mask=X.PropertyChangeMask | X.SubstructureNotifyMask)
+                    if not os.environ.get("WOW_WINDOW_ID"):
+                        self.connection.screen().root.change_attributes(event_mask=X.PropertyChangeMask | X.SubstructureNotifyMask)
 
             changed = self.watch and self._selection_changed()
             if changed or self.window is None or not _is_game_window(self.window, self.atoms):
                 self.window = _find_window(self.connection, self.atoms, self.watch)
-            image = _read_surface(self.connection, self.window, box)
+                self._visual_id = None
+            if self._visual_id is None and hasattr(self.window, "get_attributes"):
+                self._visual_id = self.window.get_attributes().visual
+            if self._visual_id is None:
+                image = _read_surface(self.connection, self.window, box)
+            else:
+                image = _read_surface(self.connection, self.window, box, visual_id=self._visual_id)
             return {"source": "live", "captured_at": utc_time(time.time()), "window_id": hex(self.window.id)}, image
         except (error.XError, error.ConnectionClosedError, OSError) as exc:
             self.close()
             raise ValueError("读取时游戏窗口发生了变化，请重新查询。") from exc
         except ValueError:
-            self.window = None
+            self.window = self._visual_id = None
             raise
 
 

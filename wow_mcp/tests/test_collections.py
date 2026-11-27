@@ -1,5 +1,6 @@
 from dataclasses import replace
 import io
+import shutil
 import subprocess
 import sys
 import unittest
@@ -8,13 +9,15 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "wow_mcp"))
 from addon_state import Fragment, LiveFrames
-from catalog import CatalogCache, MAX_EARLY_PAGES, SECTIONS
+from catalog import CatalogCache, MAX_EARLY_PAGES, SECTIONS, _matches
+
+LUA = shutil.which("lua5.1") or "lua"
 
 
 class CollectionTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        stream = io.BytesIO(subprocess.check_output(["lua", "wow_mcp/tests/collections_fixture.lua"], cwd=ROOT))
+        stream = io.BytesIO(subprocess.check_output([LUA, "wow_mcp/tests/collections_fixture.lua"], cwd=ROOT))
         cls.phases = {}
         for line in stream:
             phase, count = line.decode().split()
@@ -171,3 +174,155 @@ class CollectionTests(unittest.TestCase):
         cache, state = self.read_phase("pickupburst")
         rows = cache.result("inventory", state, "饮水", 0, 10)["entries"]
         self.assertEqual([row["count"] for row in rows], [12, 12])
+
+    def test_live_totems_and_debuff_compaction(self):
+        _, state = self.read_phase("field")
+        expired = state["totems"][3]
+        self.assertEqual(expired["status"], "empty")
+        for key in ("name", "id", "duration", "remaining", "mod_rate"):
+            self.assertNotIn(key, expired)
+        player, tank, hidden = state["group"]["members"]
+        self.assertNotIn("role", player)
+        self.assertNotIn("role", hidden)
+        self.assertNotIn("debuffs", player)
+        self.assertEqual((tank["debuffs"][0]["remaining"], tank["debuffs"][0]["stacks"]), (12.3, 2))
+        self.assertEqual(tank["debuffs"][1]["remaining"], 4.6)
+        self.assertNotIn("stacks", tank["debuffs"][1])
+
+    def test_suspended_quest_abort_publishes_latest_progress(self):
+        cache, state = self.read_phase("questabort")
+        quests = cache.result("quests", state, "", 0, 10)
+        self.assertEqual(quests["entries"][0]["objectives"][0]["current"], 6)
+
+    def test_per_section_fairness_and_merchant_priority(self):
+        fair = [s["_test_detail"] for s in self.phases["fairness"]]
+        prof_frames = [f for f in fair if f.section == "professions"]
+        self.assertGreaterEqual(prof_frames[0].count, 5)
+        self.assertEqual([f.index for f in prof_frames], list(range(1, len(prof_frames) + 1)))
+        for i in range(len(fair) - 1):
+            self.assertFalse(fair[i].section == "professions" and fair[i + 1].section == "professions")
+        self.assertIn(("equipment", 1), [(f.section, f.index) for f in fair[:6]])
+
+        merch = [s["_test_detail"] for s in self.phases["merchantprio"]]
+        self.assertEqual([(f.section, f.index) for f in merch[:2]], [("merchant", 1), ("merchant", 2)])
+        self.assertNotEqual(merch[2].section, "merchant")
+        count = merch[0].count
+        self.assertGreaterEqual(count, 4)
+        first_pass = merch[:count + (count - 1) // 2]
+        self.assertEqual([f.index for f in first_pass if f.section == "merchant"], list(range(1, count + 1)))
+        self.assertGreaterEqual(len({f.section for f in first_pass}), 3)
+
+    def test_pending_item_ids_filtering_and_resolution(self):
+        cache, state = self.read_phase("pending_partial")
+        partial = cache.result("inventory", state, "", 0, 10)
+        self.assertEqual(partial["status"], "partial")
+        self.assertTrue(partial["info"]["pending_items"])
+        self.assertEqual((partial["entries"][0]["id"], partial["entries"][0]["name"]), (555, "未缓存护腕"))
+
+        cache, state = self.read_phase("pending_resolved", cache)
+        resolved = cache.result("inventory", state, "", 0, 10)
+        self.assertEqual(resolved["status"], "ready")
+        self.assertNotIn("pending_items", resolved["info"])
+        self.assertEqual(resolved["entries"][0]["equip_slot"], "INVTYPE_WRIST")
+
+    def test_live_gcd_compaction_and_secret_mod_rate(self):
+        cache, state = self.read_phase("fixes_herb")
+        self.assertEqual(state["cooldowns"]["gcd"], {"duration": 1.5, "mod_rate": 1, "remaining": 1.1})
+        groups = state["cooldowns"]["groups"]
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(groups[0]["ids"], [1002])
+        self.assertEqual(groups[0]["status"], "active")
+        self.assertNotIn("remaining", groups[0])
+        self.assertNotIn("mod_rate", groups[0])
+
+        spells_res = cache.result("spells", state, "", 0, 10)
+        self.assertEqual(spells_res["gcd"], {"duration": 1.5, "mod_rate": 1, "remaining": 1.1})
+        by_id = {row["id"]: row for row in spells_res["entries"]}
+        self.assertEqual(by_id[1001]["rank"], "火焰")
+        self.assertNotIn("rank", by_id[1002])
+        self.assertEqual(by_id[1001]["cooldown"], {"status": "ready"})
+        self.assertEqual(by_id[1003]["cooldown"], {"status": "ready"})
+        self.assertEqual(by_id[1002]["cooldown"], {"status": "active", "duration": 7})
+
+    def test_reagent_names_arriving_after_close_reach_every_cached_recipe(self):
+        sampled_at = self.phases["late_reagents_open"][0]["catalog"]["manifest"]["professions"][6]
+        cache, state = self.read_phase("late_reagents_closed")
+        result = cache.result("professions", state, "宁神花", 0, 10)
+        self.assertEqual((result["status"], result["matched"]), ("ready", 2))
+        self.assertNotIn("pending_items", result["info"])
+        book = result["info"]["professions"][0]
+        self.assertFalse(book["window_open"])
+        self.assertEqual(book["recipes_observed_at"], sampled_at)
+        for row in result["entries"]:
+            self.assertEqual([(opt["name"], opt["carried_at_scan"]) for opt in row["reagents"][0]["options"]],
+                             [("银叶草", 10), ("宁神花", 10)])
+
+    def test_collections_and_professions_fixes(self):
+        cache, state = self.read_phase("fixes_herb")
+        inv = cache.result("inventory", state, "", 0, 10)
+        self.assertEqual(inv["info"]["free_slots"], 3)
+        self.assertEqual([b["bag"] for b in inv["info"]["bags"]], [-2, 0, 1, 4])
+        inv_by_id = {row["id"]: row for row in inv["entries"]}
+        self.assertNotIn("equip_slot", inv_by_id[201])
+        self.assertNotIn("item_string", inv_by_id[201])
+        self.assertNotIn("stats", inv_by_id[201])
+        self.assertEqual(inv_by_id[202]["equip_slot"], "INVTYPE_TRINKET")
+        self.assertEqual(inv_by_id[202]["item_string"], "item:202:0:44")
+        self.assertNotIn("stats", inv_by_id[202])
+
+        equip_by_id = {row["id"]: row for row in cache.result("equipment", state, "", 0, 10)["entries"]}
+        self.assertEqual(equip_by_id[900]["item_string"], "item:900:0:44")
+        self.assertEqual(equip_by_id[900]["stats"], {"ITEM_MOD_INTELLECT_SHORT": 4})
+        self.assertEqual(equip_by_id[901]["item_string"], "item:901:0:44")
+        self.assertNotIn("stats", equip_by_id[901])
+
+        quests = cache.result("quests", state, "", 0, 10)
+        self.assertEqual(quests["status"], "partial")
+        self.assertTrue(quests["info"]["expand_quest_headers"])
+        quest11, = quests["entries"]
+        self.assertEqual((quest11["id"], quest11["level"], quest11["zone"]), (11, 44, "荒芜之地"))
+
+        herb = cache.result("professions", state, "", 0, 10)
+        self.assertEqual(herb["status"], "ready")
+        self.assertEqual(herb["info"]["unvisited"], [])
+        self.assertEqual([p["id"] for p in herb["info"]["professions"]], [171, 182])
+
+        cache, state = self.read_phase("fixes_mining", cache)
+        mining = cache.result("professions", state, "", 0, 10)
+        self.assertEqual(mining["status"], "partial")
+        self.assertEqual(mining["info"]["unvisited"], ["采矿"])
+        self.assertEqual([p["id"] for p in mining["info"]["professions"]], [171, 186])
+
+    def test_catalog_search_and_sync_state(self):
+        cache, state = self.read_phase("fixes_herb")
+        self.assertEqual(cache.result("equipment", state, "44", 0, 10)["entries"], [])
+        self.assertEqual(cache.result("equipment", state, "item", 0, 10)["entries"], [])
+        self.assertEqual(cache.result("inventory", state, "44", 0, 10)["entries"], [])
+        self.assertEqual(cache.result("inventory", state, "item", 0, 10)["entries"], [])
+        self.assertFalse(_matches({"id": 900, "name": "法杖", "item_string": "item:900:0:44"}, "44"))
+        self.assertFalse(_matches({"id": 900, "name": "法杖", "item_string": "item:900:0:44"}, "item"))
+        self.assertTrue(_matches({"id": 900, "name": "法杖", "item_string": "item:900:0:44"}, "900"))
+
+        all_inv = cache.result("inventory", state, "", 0, 10)
+        ws_inv = cache.result("inventory", state, "   ", 0, 10)
+        self.assertEqual(ws_inv["matched"], all_inv["total"])
+        self.assertEqual(ws_inv["entries"], all_inv["entries"])
+
+        sync = CatalogCache()
+        self.assertFalse(sync.is_synced())
+        sync.observe(self.phases["startup"][0]["catalog"])
+        self.assertFalse(sync.is_synced())
+        sync.observe(self.phases["field"][0]["catalog"])
+        self.assertFalse(sync.is_synced())
+        sync, field_state = self.read_phase("field", sync)
+        self.assertTrue(sync.is_synced())
+        sync.observe(self.phases["changing"][0]["catalog"])
+        self.assertFalse(sync.is_synced())
+        sync, after_state = self.read_phase("after", sync)
+        self.assertTrue(sync.is_synced())
+
+        unavail_dir = {"session": after_state["catalog"]["session"],
+                       "manifest": {**after_state["catalog"]["manifest"],
+                                    "professions": {"status": "unavailable", "revision": 99, "parts": 0, "reason": "err"}}}
+        sync.observe(unavail_dir)
+        self.assertTrue(sync.is_synced())

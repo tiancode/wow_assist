@@ -1,6 +1,6 @@
 --- a/SimpleTotemsForever/Bar.lua
 +++ b/SimpleTotemsForever/Bar.lua
-@@ -851,51 +851,50 @@
+@@ -990,51 +990,50 @@
  -- Cooldowns, mana, timers
  ------------------------------------------------------------------------
  local GCD_SPELL = 61304 -- the global cooldown itself
@@ -90,7 +90,7 @@
  		end
  	end
  end
-@@ -1704,7 +1703,6 @@
+@@ -1904,7 +1903,6 @@
  	elseif event == "UNIT_SPELLCAST_SUCCEEDED" then
  		local unit, _, spellID = ...
  		if unit == "player" then

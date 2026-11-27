@@ -6,42 +6,50 @@ local frame = CreateFrame("Frame")
 local clock = GetTimePreciseSec or function() return debugprofilestop()/1000 end
 local records, dirty = {}, {}
 local session, sessionHex, worker, working, limit
-local jobCursor, sectionCursor, pageCursor, serial = 1, 1, 1, 0
-local priorityQuestPage, priorityPagesSent = nil, 0
+local jobCursor, sectionCursor, serial = 1, 1, 0
+local priorityQuestPage, priorityMerchantPage, priorityPagesSent = nil, nil, 0
 local maxCachedDetailPages = 128 -- per section, for the current revision only
 local function checkpoint() if clock() >= limit then coroutine.yield() end end
+local function now() return M.now and M.now() or M.read(GetServerTime) or time() end
 
 local function invalidate(section)
     dirty[section] = (dirty[section] or 0)+1
-    -- A suspended inventory scan owns only its unfinished document. Resume the
-    -- scheduler with the latest bag contents instead of finishing stale slots.
-    if working=="inventory" and section==working and worker and coroutine.status(worker)=="suspended" then
+    -- A suspended scan owns only its unfinished document. Restart the
+    -- scheduler with the latest state instead of finishing stale work.
+    if section == working and worker and coroutine.status(worker) == "suspended" then
         worker, working = nil, nil
     end
 end
 
 local function build(section, generation)
     local old = records[section]
-    local doc = M.collectors[section](checkpoint, old and old.rows)
+    local doc, pendingIDs = M.collectors[section](checkpoint, old and old.rows)
     if dirty[section] ~= generation then return end
     local data, codec, length, checksum = M.packDocument(doc, checkpoint)
     if dirty[section] ~= generation then return end
     assert(length <= 16*1024*1024, "清单过大")
-    local observed = M.read(GetServerTime) or time()
+    local observed = now()
     local retry = old and old.pendingItems and math.min(60,(old.retry or 2)*2) or 2
     if old and old.data==data and old.meta.codec==codec then
         -- The manifest dates the latest scan. The wire pages still describe
         -- exactly the same revision and retain their original timestamp.
+        old.pendingItems = doc.info.pending_items
+        old.pendingIDs = pendingIDs
         old.meta.at, old.retry = observed, retry
         dirty[section] = nil
         return
     end
     local revision = (old and old.meta.revision or 0)+1
-    if section=="quests" then priorityQuestPage=1 end
+    local parts = math.ceil(#data/M.frameChunk)
+    if section=="quests" then
+        priorityQuestPage = parts>0 and 1 or nil
+    elseif section=="merchant" then
+        priorityMerchantPage = (doc.status~="closed" and parts>0) and 1 or nil
+    end
     local meta = {revision=revision, at=observed, count=#doc.entries, status=doc.status,
-                  parts=math.ceil(#data/M.frameChunk), codec=codec, length=length, checksum=checksum}
-    records[section] = {meta=meta, data=data, pendingItems=doc.info.pending_items, retry=retry,
-                        revisionAt=observed, packets={}, codes={},
+                  parts=parts, codec=codec, length=length, checksum=checksum}
+    records[section] = {meta=meta, data=data, pendingItems=doc.info.pending_items, pendingIDs=pendingIDs,
+                        retry=retry, revisionAt=observed, cursor=1, packets={}, codes={},
                         rows=(section=="spells" or section=="quests") and doc.entries or nil}
     dirty[section] = nil
 end
@@ -66,6 +74,8 @@ local function advance()
         local old = records[working]
         records[working] = {meta={status="unavailable", revision=(old and old.meta.revision or 0)+1, parts=0,
                                   reason=tostring(err)}}
+        if working=="quests" then priorityQuestPage = nil
+        elseif working=="merchant" then priorityMerchantPage = nil end
         dirty[working] = nil
     end
     if not ok or coroutine.status(worker)=="dead" then worker, working = nil, nil end
@@ -73,24 +83,33 @@ end
 
 local changes = {
     BAG_UPDATE_DELAYED={"inventory","professions"}, PLAYER_EQUIPMENT_CHANGED={"equipment","inventory"},
-    UPDATE_INVENTORY_DURABILITY={"equipment","inventory"}, QUEST_LOG_UPDATE={"quests"}, QUEST_WATCH_UPDATE={"quests"},
+    UPDATE_INVENTORY_DURABILITY={"equipment"}, QUEST_LOG_UPDATE={"quests"}, QUEST_WATCH_UPDATE={"quests"},
     SPELLS_CHANGED={"spells"}, SPELL_TEXT_UPDATE={"spells"}, PLAYER_LEVEL_UP={"spells","quests"},
     SKILL_LINES_CHANGED={"professions"}, TRADE_SKILL_SHOW={"professions"}, TRADE_SKILL_CLOSE={"professions"},
     TRADE_SKILL_LIST_UPDATE={"professions"}, TRADE_SKILL_DATA_SOURCE_CHANGED={"professions"},
     TRADE_SKILL_ITEM_UPDATE={"professions"}, MERCHANT_SHOW={"merchant"}, MERCHANT_UPDATE={"merchant"},
     MERCHANT_CLOSED={"merchant"}, GET_ITEM_INFO_RECEIVED={}, ITEM_DATA_LOAD_RESULT={},
 }
+local itemSections = {"inventory", "equipment", "merchant", "professions"}
 for event in pairs(changes) do frame:RegisterEvent(event) end
-frame:SetScript("OnEvent",function(_,event)
+frame:SetScript("OnEvent",function(_,event,arg1)
     if not session then return end
-    if event=="MERCHANT_SHOW" or event=="MERCHANT_CLOSED" then M.merchantOpen = event=="MERCHANT_SHOW" end
+    if event=="MERCHANT_SHOW" or event=="MERCHANT_CLOSED" then
+        M.merchantOpen = event=="MERCHANT_SHOW"
+        if event=="MERCHANT_CLOSED" then priorityMerchantPage = nil end
+    end
     if event=="TRADE_SKILL_SHOW" or event=="TRADE_SKILL_CLOSE" then M.tradeOpen = event=="TRADE_SKILL_SHOW" end
     for _,key in ipairs(changes[event]) do
         if key ~= "professions" or event ~= "BAG_UPDATE_DELAYED" or M.tradeOpen then invalidate(key) end
     end
     if event=="GET_ITEM_INFO_RECEIVED" or event=="ITEM_DATA_LOAD_RESULT" then
-        for _,key in ipairs({"inventory","equipment","merchant"}) do
-            if records[key] and records[key].pendingItems then invalidate(key) end
+        local itemID = M.public(arg1)
+        if type(itemID) ~= "number" then itemID = nil end
+        for _,key in ipairs(itemSections) do
+            local record = records[key]
+            if record and record.pendingItems and (not itemID or not record.pendingIDs or record.pendingIDs[itemID]) then
+                invalidate(key)
+            end
         end
     end
     if next(dirty) then frame:SetScript("OnUpdate",advance) end
@@ -100,11 +119,11 @@ local function isShown(widget) return widget and M.read(widget.IsShown,widget) o
 function M.setCollectionActive(enabled)
     if enabled == (session~=nil) then return end
     records, dirty, worker, working = {}, {}, nil, nil
-    jobCursor, sectionCursor, pageCursor = 1,1,1
-    priorityQuestPage, priorityPagesSent = nil,0
+    jobCursor, sectionCursor = 1, 1
+    priorityQuestPage, priorityMerchantPage, priorityPagesSent = nil, nil, 0
     if enabled then
         serial = serial+1
-        local stamp = M.read(GetServerTime) or time()
+        local stamp = now()
         local _,_,_,nonce = M.packDocument({realm=M.read(GetRealmName),name=M.read(UnitName,"player"),
                                           clock=math.floor(clock()*1000),serial=serial})
         session = M.uint32(stamp)..M.uint32(nonce)
@@ -162,36 +181,45 @@ local function detailPage(key, record, page)
 end
 
 local function nextRegularDetail(skip)
-    local maximum = 0
-    for _, key in ipairs(sections) do
-        local r = available(key, skip)
-        if r then maximum=math.max(maximum,r.meta.parts) end
-    end
-    if maximum==0 then return end
-    if pageCursor > maximum then pageCursor = 1 end
-    for _=1,#sections*2 do
-        local key, page = sections[sectionCursor], pageCursor
-        sectionCursor = sectionCursor+1
-        if sectionCursor>#sections then sectionCursor=1; pageCursor=pageCursor%maximum+1 end
+    for _ = 1, #sections do
+        local key = sections[sectionCursor]
+        sectionCursor = sectionCursor % #sections + 1
         local record = available(key, skip)
-        if record and page<=record.meta.parts then return detailPage(key,record,page) end
+        if record then
+            local page = record.cursor or 1
+            if page > record.meta.parts then page = 1 end
+            record.cursor = page % record.meta.parts + 1
+            return detailPage(key, record, page)
+        end
     end
 end
 
 function M.nextDetailFrame()
-    local quests = priorityQuestPage and available("quests")
-    if not quests or priorityPagesSent>=2 then
-        local regular, codes, page = nextRegularDetail(quests and "quests")
+    local key, page, record
+    if priorityQuestPage then
+        local quests = available("quests")
+        if quests then key, page, record = "quests", priorityQuestPage, quests end
+    end
+    if not record and priorityMerchantPage then
+        local merchant = available("merchant")
+        if merchant then key, page, record = "merchant", priorityMerchantPage, merchant end
+    end
+    if not record or priorityPagesSent >= 2 then
+        local regular, codes, regularPage = nextRegularDetail(key)
         if regular then
-            priorityPagesSent=0
-            return regular, codes, page
+            priorityPagesSent = 0
+            return regular, codes, regularPage
         end
     end
-    if quests then
-        local page = priorityQuestPage
-        priorityQuestPage = page<quests.meta.parts and page+1 or nil
-        priorityPagesSent = math.min(2,priorityPagesSent+1)
-        return detailPage("quests",quests,page)
+    if record then
+        local nextPage = page < record.meta.parts and page + 1 or nil
+        if key == "quests" then
+            priorityQuestPage = nextPage
+        else
+            priorityMerchantPage = nextPage
+        end
+        priorityPagesSent = math.min(2, priorityPagesSent + 1)
+        return detailPage(key, record, page)
     end
 end
 

@@ -23,6 +23,9 @@ M.read = read
 function M.field(t, key)
     if t then return read(field, t, key) end
 end
+function M.now()
+    return read(time) or read(GetServerTime)
+end
 
 local function questAt(watch)
     local api = C_QuestLog or {}
@@ -70,7 +73,7 @@ end
 M.unit = unit
 
 function M.snapshot()
-    local state = { v = 1, at = read(GetServerTime) or time(), player = unit("player"),
+    local state = { v = 1, at = M.now(), player = unit("player"),
                     zone = read(GetZoneText), subzone = read(GetSubZoneText), quests = M.list() }
     local combat = read(UnitAffectingCombat, "player")
     if combat ~= nil then state.in_combat = combat and true or false end
@@ -81,9 +84,13 @@ function M.snapshot()
         state.map_id = map
         local pos = read(C_Map.GetPlayerMapPosition, map, "player")
         if pos then
-            local x, y = read(function(p) return p:GetXY() end, pos)
-            if type(x) == "number" and type(y) == "number" then
-                state.x, state.y = math.floor(x * 1000 + .5) / 10, math.floor(y * 1000 + .5) / 10
+            local getXY = M.field(pos, "GetXY")
+            if getXY then
+                local x, y = read(getXY, pos)
+                if type(x) == "number" and type(y) == "number"
+                   and x == x and y == y and math.abs(x) < math.huge and math.abs(y) < math.huge then
+                    state.x, state.y = math.floor(x * 1000 + .5) / 10, math.floor(y * 1000 + .5) / 10
+                end
             end
         end
     end
@@ -114,7 +121,11 @@ end
 local function json(value, step)
     local kind = type(value)
     if kind == "string" then return quote(value) end
-    if kind == "number" or kind == "boolean" then return tostring(value) end
+    if kind == "number" then
+        if value ~= value or value == math.huge or value == -math.huge then return "null" end
+        return tostring(value)
+    end
+    if kind == "boolean" then return tostring(value) end
     local parts = {}
     if getmetatable(value) == listType or value[1] ~= nil then
         for i, item in ipairs(value) do
@@ -131,6 +142,7 @@ local function json(value, step)
 end
 
 local function uint32(n)
+    n = math.floor(n)
     return string.char(math.floor(n / 16777216) % 256, math.floor(n / 65536) % 256,
                        math.floor(n / 256) % 256, n % 256)
 end
@@ -155,13 +167,20 @@ function M.livePackets(state, session, step)
     return packets
 end
 
+local sbyte = string.byte
 function M.packDocument(document, step)
     local body = json(document, step)
-    local a, b = 1, 0
-    for i = 1, #body do
-        a = (a + body:byte(i)) % 65521
-        b = (b + a) % 65521
-        if step and i%1024 == 0 then step() end
+    local a, b, len = 1, 0, #body
+    for start = 1, len, 256 do
+        local stop = start + 255
+        if stop > len then stop = len end
+        for i = start, stop do
+            a = a + sbyte(body, i)
+            b = b + a
+        end
+        a = a % 65521
+        b = b % 65521
+        if step and stop % 1024 == 0 then step() end
     end
     local data, codec = body, "K"
     local method = Enum and Enum.CompressionMethod and Enum.CompressionMethod.Deflate
