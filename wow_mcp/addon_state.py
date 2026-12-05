@@ -19,7 +19,7 @@ FIXED_HEADER = struct.Struct(">7scc8sIIIIII")
 FIXED_SIZE = 176
 FIXED_CHUNK = FIXED_SIZE - FIXED_HEADER.size
 LANES = {b"L":"live", b"S":"spells", b"Q":"quests", b"I":"inventory", b"E":"equipment",
-         b"P":"professions", b"M":"merchant"}
+         b"P":"professions", b"M":"merchant", b"C":"world_chat"}
 KEYS = ("v", "at", "player", "target", "zone", "subzone", "map_id", "x", "y", "in_combat",
         "tracked_count", "quests", "name", "class", "level", "health", "max_health", "id", "title", "objective")
 KEY_BYTES = [b'"' + name.encode("ascii") + b'":' for name in KEYS]
@@ -46,7 +46,8 @@ def unpack_document(body, codec, length, checksum):
         body = _inflate(body, length)
     if len(body) != length or zlib.adler32(body) != checksum:
         raise ValueError("完整快照的长度或校验和不符，请重新查询。")
-    return json.loads(TOKENS.sub(lambda m: KEY_BYTES[m[0][0] - 1], body))
+    raw = TOKENS.sub(lambda m: KEY_BYTES[m[0][0] - 1], body)
+    return json.loads(raw.decode("utf-8", errors="replace"))
 
 
 def _snapshot(identity, parts, now):

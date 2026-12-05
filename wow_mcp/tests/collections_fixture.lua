@@ -186,7 +186,7 @@ local function emit(phase,n)
         clock=clock+1
     end
 end
-local function event(name, arg1) frame.scripts.OnEvent(frame, name, arg1) end
+local function event(name, ...) frame.scripts.OnEvent(frame, name, ...) end
 M.setCollectionActive(true)
 emit("startup",1)
 flush(); emit("field",75)
@@ -388,3 +388,58 @@ assert(frame.scripts.OnUpdate, "resolving the first reagent lost the second")
 flush()
 assert(recipeReads == 2, "resolving names reopened or rescanned a closed book")
 emit("late_reagents_closed", 45)
+
+-- World chat filtering, hyperlink/color cleanup, UTF-8 truncation, sender dedup, and throttle.
+event("CHAT_MSG_CHANNEL", "交易频道噪音", "商人", "", "2. 交易", "", "", 0, 2, "交易")
+event("CHAT_MSG_CHANNEL", secret, "保密人", "", "4. 大脚世界频道", "", "", 0, 4, "大脚世界频道")
+event("CHAT_MSG_CHANNEL", "|cnIQ4:|Hitem:17741::::::::53|h[自然的拥抱]|h|r 黑石深渊来1奶\228\184", "张三", "", "4. 大脚世界频道", "", "", 0, 4, "大脚世界频道")
+flush()
+emit("world_chat_first", 12)
+-- Burst during cooldown should buffer without interrupting current revision until cooldown expires.
+event("CHAT_MSG_CHANNEL", "玛拉顿公主车来DPS", "李四", "", "4. 大脚世界频道", "", "", 0, 4, "大脚世界频道")
+event("CHAT_MSG_CHANNEL", "黑石深渊竞技场来DPS " .. string.rep("刷屏", 40), "张三", "", "4. 大脚世界频道", "", "", 0, 4, "大脚世界频道")
+assert(not frame.scripts.OnUpdate, "world_chat cooldown should hold burst messages")
+uiClock = uiClock + 16
+clock = clock + 16
+M.sample(function() end)
+assert(frame.scripts.OnUpdate, "world_chat pending messages should flush after cooldown")
+flush()
+emit("world_chat_second", 12)
+
+-- collectors.world_chat must copy atomically without invoking step() mid-loop.
+local atomicDoc = M.collectors.world_chat(function() error("world_chat collector must not yield") end)
+assert(#atomicDoc.entries == 2, "atomic world_chat copy lost entries")
+
+-- Double-15s cooldown fix: priority broadcast completing 10s after build must NOT push cooldown out to +25s.
+uiClock = uiClock + 16
+clock = clock + 16
+M.sample(function() end)
+event("CHAT_MSG_CHANNEL", "  \000\007|cn not a color: 保留\027文本\n\t\127 \228\184  ", "王五\000\127", "", "4. 大脚世界频道", "", "", 0, 4, "大脚世界频道")
+assert(not M.recordWorldChat("  \000\007\127\228\184  ", "空人", "4. 大脚世界频道", "大脚世界频道"),
+       "control-char-only world chat should be rejected")
+flush()
+-- Simulate priority passes finishing 10s after build.
+uiClock = uiClock + 10
+clock = clock + 10
+emit("world_chat_hardened", 12)
+-- Queue another shout and advance only 6s (16s since build, 6s since priority finish).
+event("CHAT_MSG_CHANNEL", "15秒节流回归测试", "赵六", "", "4. 大脚世界频道", "", "", 0, 4, "大脚世界频道")
+assert(not frame.scripts.OnUpdate, "world_chat should still wait remaining 5s before 15s build mark")
+uiClock = uiClock + 6
+clock = clock + 6
+M.sample(function() end)
+assert(frame.scripts.OnUpdate, "world_chat should flush 15s after build without double-15s cooldown")
+flush()
+
+-- /wowmcp off clears worldChatLog and stops recording new CHAT_MSG_CHANNEL events.
+WoWMCPSettings.enabled = false
+M.setCollectionActive(false)
+assert(#M.collectors.world_chat().entries == 0, "disabling addon did not clear worldChatLog")
+event("CHAT_MSG_CHANNEL", "关闭后不应记录的消息", "路人甲", "", "4. 大脚世界频道", "", "", 0, 4, "大脚世界频道")
+assert(#M.collectors.world_chat().entries == 0, "CHAT_MSG_CHANNEL recorded while WoWMCPSettings.enabled is false")
+WoWMCPSettings.enabled = true
+M.setCollectionActive(true)
+flush()
+assert(#M.collectors.world_chat().entries == 0, "stale messages leaked across /wowmcp off -> on")
+event("CHAT_MSG_CHANNEL", "重新开启后的消息", "路人乙", "", "4. 大脚世界频道", "", "", 0, 4, "大脚世界频道")
+assert(#M.collectors.world_chat().entries == 1, "CHAT_MSG_CHANNEL did not resume after /wowmcp on")

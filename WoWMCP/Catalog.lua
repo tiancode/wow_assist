@@ -1,13 +1,14 @@
 local _, M = ...
-local sections = {"spells", "quests", "inventory", "equipment", "professions", "merchant"}
-local kinds = {spells="S", quests="Q", inventory="I", equipment="E", professions="P", merchant="M"}
+local sections = {"spells", "quests", "inventory", "equipment", "professions", "merchant", "world_chat"}
+local kinds = {spells="S", quests="Q", inventory="I", equipment="E", professions="P", merchant="M", world_chat="C"}
 
 local frame = CreateFrame("Frame")
 local clock = GetTimePreciseSec or function() return debugprofilestop()/1000 end
 local records, dirty = {}, {}
 local session, sessionHex, worker, working, limit
 local jobCursor, sectionCursor, serial = 1, 1, 0
-local priorityQuestPage, priorityMerchantPage, priorityPagesSent = nil, nil, 0
+local priorityQuestPage, priorityMerchantPage, priorityWorldChatPage, priorityWorldChatPasses, priorityPagesSent = nil, nil, nil, 0, 0
+local worldChatPending, worldChatNextAt = false, 0
 local maxCachedDetailPages = 128 -- per section, for the current revision only
 local function checkpoint() if clock() >= limit then coroutine.yield() end end
 local function now() return M.now and M.now() or M.read(GetServerTime) or time() end
@@ -45,6 +46,10 @@ local function build(section, generation)
         priorityQuestPage = parts>0 and 1 or nil
     elseif section=="merchant" then
         priorityMerchantPage = (doc.status~="closed" and parts>0) and 1 or nil
+    elseif section=="world_chat" then
+        priorityWorldChatPage = (#doc.entries>0 and parts>0) and 1 or nil
+        priorityWorldChatPasses = priorityWorldChatPage and 2 or 0
+        worldChatNextAt = #doc.entries>0 and (clock() + 15) or 0
     end
     local meta = {revision=revision, at=observed, count=#doc.entries, status=doc.status,
                   parts=parts, codec=codec, length=length, checksum=checksum}
@@ -75,7 +80,8 @@ local function advance()
         records[working] = {meta={status="unavailable", revision=(old and old.meta.revision or 0)+1, parts=0,
                                   reason=tostring(err)}}
         if working=="quests" then priorityQuestPage = nil
-        elseif working=="merchant" then priorityMerchantPage = nil end
+        elseif working=="merchant" then priorityMerchantPage = nil
+        elseif working=="world_chat" then priorityWorldChatPage, priorityWorldChatPasses = nil, 0 end
         dirty[working] = nil
     end
     if not ok or coroutine.status(worker)=="dead" then worker, working = nil, nil end
@@ -89,10 +95,25 @@ local changes = {
     TRADE_SKILL_LIST_UPDATE={"professions"}, TRADE_SKILL_DATA_SOURCE_CHANGED={"professions"},
     TRADE_SKILL_ITEM_UPDATE={"professions"}, MERCHANT_SHOW={"merchant"}, MERCHANT_UPDATE={"merchant"},
     MERCHANT_CLOSED={"merchant"}, GET_ITEM_INFO_RECEIVED={}, ITEM_DATA_LOAD_RESULT={},
+    CHAT_MSG_CHANNEL={},
 }
 local itemSections = {"inventory", "equipment", "merchant", "professions"}
 for event in pairs(changes) do frame:RegisterEvent(event) end
-frame:SetScript("OnEvent",function(_,event,arg1)
+frame:SetScript("OnEvent",function(_,event,arg1,arg2,arg3,arg4,arg5,arg6,arg7,arg8,arg9)
+    if event=="CHAT_MSG_CHANNEL" then
+        if not (WoWMCPSettings and WoWMCPSettings.enabled) then return end
+        if M.recordWorldChat and M.recordWorldChat(arg1, arg2, arg4, arg9) and session then
+            if not dirty.world_chat and not priorityWorldChatPage and clock() >= worldChatNextAt then
+                worldChatPending = false
+                worldChatNextAt = clock() + 15
+                invalidate("world_chat")
+                frame:SetScript("OnUpdate",advance)
+            else
+                worldChatPending = true
+            end
+        end
+        return
+    end
     if not session then return end
     if event=="MERCHANT_SHOW" or event=="MERCHANT_CLOSED" then
         M.merchantOpen = event=="MERCHANT_SHOW"
@@ -120,7 +141,8 @@ function M.setCollectionActive(enabled)
     if enabled == (session~=nil) then return end
     records, dirty, worker, working = {}, {}, nil, nil
     jobCursor, sectionCursor = 1, 1
-    priorityQuestPage, priorityMerchantPage, priorityPagesSent = nil, nil, 0
+    priorityQuestPage, priorityMerchantPage, priorityWorldChatPage, priorityWorldChatPasses, priorityPagesSent = nil, nil, nil, 0, 0
+    worldChatPending, worldChatNextAt = false, 0
     if enabled then
         serial = serial+1
         local stamp = now()
@@ -133,7 +155,10 @@ function M.setCollectionActive(enabled)
         frame:SetScript("OnUpdate",advance)
     else
         session = nil
-        if WoWMCPSettings and not WoWMCPSettings.enabled then M.clearProfessionBooks() end
+        if WoWMCPSettings and not WoWMCPSettings.enabled then
+            M.clearProfessionBooks()
+            if M.clearWorldChat then M.clearWorldChat() end
+        end
         frame:SetScript("OnUpdate",nil)
     end
 end
@@ -144,6 +169,12 @@ function M.sample(step)
     if book and book.meta.status == "unavailable" then book = nil end
     M.addLive(state, book and book.rows, book and book.meta.revision, step)
     state.player.money_copper = M.read(GetMoney)
+    if worldChatPending and not dirty.world_chat and not priorityWorldChatPage and clock() >= worldChatNextAt then
+        worldChatPending = false
+        worldChatNextAt = clock() + 15
+        invalidate("world_chat")
+        frame:SetScript("OnUpdate",advance)
+    end
     local directory = {session=sessionHex, manifest={}}
     for _, key in ipairs(sections) do
         local record = records[key]
@@ -204,6 +235,10 @@ function M.nextDetailFrame()
         local merchant = available("merchant")
         if merchant then key, page, record = "merchant", priorityMerchantPage, merchant end
     end
+    if not record and priorityWorldChatPage then
+        local worldChat = available("world_chat")
+        if worldChat then key, page, record = "world_chat", priorityWorldChatPage, worldChat end
+    end
     if not record or priorityPagesSent >= 2 then
         local regular, codes, regularPage = nextRegularDetail(key)
         if regular then
@@ -215,8 +250,18 @@ function M.nextDetailFrame()
         local nextPage = page < record.meta.parts and page + 1 or nil
         if key == "quests" then
             priorityQuestPage = nextPage
-        else
+        elseif key == "merchant" then
             priorityMerchantPage = nextPage
+        else
+            if nextPage then
+                priorityWorldChatPage = nextPage
+            elseif priorityWorldChatPasses > 1 then
+                priorityWorldChatPasses = priorityWorldChatPasses - 1
+                priorityWorldChatPage = 1
+            else
+                priorityWorldChatPage, priorityWorldChatPasses = nil, 0
+                worldChatNextAt = math.max(worldChatNextAt, clock() + 2)
+            end
         end
         priorityPagesSent = math.min(2, priorityPagesSent + 1)
         return detailPage(key, record, page)

@@ -11,6 +11,12 @@ local CLASS_COORDS = CLASS_ICON_TCOORDS or {
     PALADIN = {0, .25, .5, .75},
 }
 A.cards = cards
+A.ALERT_COLORS = {
+    aggro = { 1.0, 0.16, 0.16, 0.95 },
+    poison = { 0.20, 1.0, 0.25, 0.90 },
+    disease = { 1.0, 0.75, 0.15, 0.90 },
+    threat = { 1.0, 0.62, 0.12, 0.90 },
+}
 
 function A.BuildHealthCurve()
     if C_CurveUtil and C_CurveUtil.CreateColorCurve then
@@ -105,6 +111,137 @@ local function MakeRangeShade(card)
     if card.incoming then grayTexture("OVERLAY", card.incoming:GetStatusBarTexture(), 0.72) end
     shade:SetAlpha(0)
     card.rangeShade, card.shadeAlpha = shade, 0
+end
+
+local function MakeAlertBorder(card)
+    local border = CreateFrame("Frame", nil, card)
+    border:SetAllPoints(card)
+    border:SetFrameLevel(card:GetFrameLevel() + 9)
+    border:EnableMouse(false)
+    local thickness = 2
+    local top = border:CreateTexture(nil, "OVERLAY")
+    top:SetPoint("TOPLEFT", border, "TOPLEFT", 0, 0)
+    top:SetPoint("TOPRIGHT", border, "TOPRIGHT", 0, 0)
+    top:SetHeight(thickness)
+    local bottom = border:CreateTexture(nil, "OVERLAY")
+    bottom:SetPoint("BOTTOMLEFT", border, "BOTTOMLEFT", 0, 0)
+    bottom:SetPoint("BOTTOMRIGHT", border, "BOTTOMRIGHT", 0, 0)
+    bottom:SetHeight(thickness)
+    local left = border:CreateTexture(nil, "OVERLAY")
+    left:SetPoint("TOPLEFT", border, "TOPLEFT", 0, -thickness)
+    left:SetPoint("BOTTOMLEFT", border, "BOTTOMLEFT", 0, thickness)
+    left:SetWidth(thickness)
+    local right = border:CreateTexture(nil, "OVERLAY")
+    right:SetPoint("TOPRIGHT", border, "TOPRIGHT", 0, -thickness)
+    right:SetPoint("BOTTOMRIGHT", border, "BOTTOMRIGHT", 0, thickness)
+    right:SetWidth(thickness)
+    border.edges = { top, bottom, left, right }
+    border:Hide()
+    card.alertBorder = border
+    card.alertState = nil
+end
+
+local function ApplyAlertBorder(card, state)
+    if card.alertState == state then return end
+    card.alertState = state
+    local border = card.alertBorder
+    if not border then return end
+    local color = state and A.ALERT_COLORS[state]
+    if color then
+        local r, g, b, a = color[1], color[2], color[3], color[4]
+        for _, edge in ipairs(border.edges) do
+            edge:SetColorTexture(r, g, b, a)
+        end
+        border.color = { r, g, b, a }
+        border:Show()
+    else
+        border.color = nil
+        border:Hide()
+    end
+end
+
+local function ReadField(tbl, key)
+    return tbl[key]
+end
+
+local function ReadThreat(unit)
+    if not UnitThreatSituation then return nil end
+    local ok, status = pcall(UnitThreatSituation, unit)
+    if not ok or Secret(status) then return nil end
+    if status == 3 or status == 2 then return status end
+    return nil
+end
+
+function A.AreAurasSecret()
+    if not (C_Secrets and C_Secrets.ShouldAurasBeSecret) then return false end
+    local ok, secret = pcall(C_Secrets.ShouldAurasBeSecret)
+    if not ok or Secret(secret) then return true end
+    return secret and true or false
+end
+
+local function ReadDispel(unit, aurasSecret)
+    local found
+    if C_UnitAuras and C_UnitAuras.GetAuraDataByIndex then
+        if aurasSecret == nil then aurasSecret = A.AreAurasSecret() end
+        if aurasSecret then return nil end
+        for index = 1, 40 do
+            if C_Secrets and C_Secrets.ShouldUnitAuraIndexBeSecret then
+                local ok, secret = pcall(C_Secrets.ShouldUnitAuraIndexBeSecret, unit, index, "HARMFUL|RAID")
+                if not ok or Secret(secret) or secret then return found end
+            end
+            local ok, aura = pcall(C_UnitAuras.GetAuraDataByIndex, unit, index, "HARMFUL|RAID")
+            if not ok or Secret(aura) or not aura or type(aura) ~= "table" then break end
+            local fieldOk, dispel = pcall(ReadField, aura, "dispelName")
+            if fieldOk and not Secret(dispel) then
+                if dispel == "Poison" then return "poison"
+                elseif dispel == "Disease" then found = "disease" end
+            end
+        end
+    elseif UnitDebuff then
+        if aurasSecret == nil then aurasSecret = A.AreAurasSecret() end
+        if aurasSecret then return nil end
+        for index = 1, 40 do
+            local ok, name, _, _, dispel = pcall(UnitDebuff, unit, index, "RAID")
+            if not ok or Secret(name) or not name then break end
+            if not Secret(dispel) then
+                if dispel == "Poison" then return "poison"
+                elseif dispel == "Disease" then found = "disease" end
+            end
+        end
+    end
+    return found
+end
+
+local function RefreshAlertBorder(card)
+    if card.healthInactive then
+        ApplyAlertBorder(card, nil)
+        return
+    end
+    local state
+    if card.threatLevel == 3 then
+        state = "aggro"
+    elseif card.dispelType == "poison" or card.dispelType == "disease" then
+        state = card.dispelType
+    elseif card.threatLevel == 2 then
+        state = "threat"
+    end
+    ApplyAlertBorder(card, state)
+end
+
+function A.UpdateThreat(card)
+    card.threatLevel = ReadThreat(card.unit)
+    RefreshAlertBorder(card)
+end
+
+function A.UpdateDispel(card, aurasSecret)
+    card.dispelType = ReadDispel(card.unit, aurasSecret)
+    RefreshAlertBorder(card)
+end
+
+function A.UpdateAlert(card, aurasSecret)
+    card.threatLevel = ReadThreat(card.unit)
+    card.dispelType = ReadDispel(card.unit, aurasSecret)
+    RefreshAlertBorder(card)
 end
 
 local function AlphaForFlag(flag, whenTrue, whenFalse, unknown)
@@ -211,6 +348,7 @@ local function RenderHealth(card, calculator, offline, inactive)
         card.healthText:SetFormattedText("%s / %s", health, maximum)
     end
     if card.healthInactive ~= inactive then
+        local wasInactive = card.healthInactive
         if inactive then
             card.health:SetStatusBarColor(0.30, 0.32, 0.36)
             card.power:SetStatusBarColor(0.30, 0.32, 0.36)
@@ -219,6 +357,11 @@ local function RenderHealth(card, calculator, offline, inactive)
             card.power:SetStatusBarColor(0.2, 0.48, 1)
         end
         card.healthInactive = inactive
+        if wasInactive and not inactive then
+            A.UpdateAlert(card)
+        else
+            RefreshAlertBorder(card)
+        end
     end
     if calculator then
         local amount = calculator:GetIncomingHeals()
@@ -262,6 +405,8 @@ local function ClearAbsentCard(card)
     -- A visible slot can acquire a new occupant before its queued draw.
     predictionRetries[card] = nil
     card.occupantGUID, card.occupantName, card.healthInactive = nil, nil, nil
+    card.threatLevel, card.dispelType = nil, nil
+    ApplyAlertBorder(card, nil)
     card.nameText:SetText("")
     card.role:SetText("")
     card.classIcon:Hide()
@@ -301,6 +446,7 @@ local function RefreshHealth(card, reason)
         end
         UpdatePower(card)
         A.UpdateRange(card)
+        A.UpdateAlert(card)
         card.occupantGUID = guid
         return
     end
@@ -343,6 +489,8 @@ function A.SyncVisibleCard(card, rosterChanged)
     else
         visibleCardsByUnit[card.unit] = nil
         pendingUpdates[card], predictionRetries[card] = nil, nil
+        card.threatLevel, card.dispelType = nil, nil
+        ApplyAlertBorder(card, nil)
     end
 end
 
@@ -427,7 +575,9 @@ function A.CreateUnitCard(groupRoot, parent, unit, x, y, onShowSnippet)
         GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
         GameTooltip:SetText("点击这条血条，为这个队友施法")
         for _, binding in ipairs(A.resolvedBindings) do
-            GameTooltip:AddDoubleLine(binding.key, A.BindingLabel(binding), 1, 1, 1, 0.4, 0.95, 0.8)
+            if not binding.downrankKey or binding.available then
+                GameTooltip:AddDoubleLine(binding.key, A.BindingLabel(binding), 1, 1, 1, 0.4, 0.95, 0.8)
+            end
         end
         GameTooltip:AddLine("中键选中。确认超距或队友未加载时，血条变灰。", 0.8, 0.8, 0.8)
         GameTooltip:Show()
@@ -436,6 +586,7 @@ function A.CreateUnitCard(groupRoot, parent, unit, x, y, onShowSnippet)
 
     A.Safe(MakePrediction, card)
     MakeRangeShade(card)
+    MakeAlertBorder(card)
     A.Safe(AddAuras, card)
     card:SetScript("OnShow", A.OnCardVisibilityChanged)
     card:SetScript("OnHide", A.OnCardVisibilityChanged)
@@ -455,4 +606,5 @@ A.unitUpdates = {
     UNIT_FLAGS = UpdateHealth,
     UNIT_NAME_UPDATE = function(card) RefreshHealth(card, "name") end,
     UNIT_CONNECTION = UpdateCard,
+    UNIT_AURA = A.UpdateDispel,
 }

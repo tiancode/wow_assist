@@ -1,15 +1,16 @@
 """Reassemble versioned, low-frequency catalogs observed in verified live frames."""
 import base64
 import binascii
-from collections import OrderedDict
+from collections import OrderedDict, deque
 
 from addon_state import FIXED_CHUNK, unpack_document
 from game_files import utc_time
 
-SECTIONS = ("quests", "inventory", "equipment", "spells", "professions", "merchant")
+SECTIONS = ("quests", "inventory", "equipment", "spells", "professions", "merchant", "world_chat")
 CHUNK = 768
 MAX_DOCUMENT = 16 * 1024 * 1024
 MAX_EARLY_PAGES = 256
+MAX_PENDING_WORLD_CHAT = 32
 
 
 def _identity(meta):
@@ -26,20 +27,25 @@ def _identity(meta):
 
 
 class CatalogCache:
-    def __init__(self):
+    def __init__(self, on_world_chat=None):
         self.session = None
         self.manifest = {}
         self.sections = {}
+        self._last_ready = {}
         self._early_pages = OrderedDict()
+        self._pending_world_chat = deque(maxlen=MAX_PENDING_WORLD_CHAT)
+        self._on_world_chat = on_world_chat
 
     def observe(self, directory):
         session = directory.get("session") if isinstance(directory, dict) else None
         if self.session != session:
             self.sections.clear()
+            self._last_ready.clear()
         self.session = session
         raw_manifest = directory.get("manifest", {}) if isinstance(session, str) else {}
         self.manifest = {}
         if directory is None:
+            self._last_ready.clear()
             self._early_pages.clear()
             return
         if not isinstance(session, str) or not session or not isinstance(raw_manifest, dict):
@@ -74,7 +80,7 @@ class CatalogCache:
                 part = base64.b64decode(data, validate=True)
             except (ValueError, binascii.Error) as exc:
                 raise ValueError("清单页编码无效。") from exc
-            self._store_page(entry,meta,index,part)
+            self._store_page(section,entry,meta,index,part)
 
         # An interleaved detail page may arrive before the live snapshot that
         # announces its revision. Only a matching manifest can publish it.
@@ -89,8 +95,7 @@ class CatalogCache:
                 except ValueError:
                     pass  # The affected section records its retry reason.
 
-    @staticmethod
-    def _store_page(entry, meta, index, part):
+    def _store_page(self, section, entry, meta, index, part):
         parts = entry["parts"]
         chunk = meta.get("part_bytes",CHUNK)
         if not 0 < len(part) <= chunk or (index < meta["parts"] and len(part) != chunk):
@@ -109,6 +114,15 @@ class CatalogCache:
                         or doc.get("status") != meta.get("status")):
                     raise ValueError("清单内容与索引不符。")
                 entry["doc"] = doc
+                if section == "world_chat":
+                    self._last_ready[section] = {"doc": doc, "revision": meta["revision"], "at": meta["at"]}
+                    if self._on_world_chat is not None:
+                        try:
+                            self._on_world_chat(doc)
+                        except Exception:
+                            pass
+                    else:
+                        self._pending_world_chat.append(doc)
 
     def accept_fixed(self, fragment):
         if self.session is not None and fragment.session != self.session:
@@ -128,7 +142,7 @@ class CatalogCache:
         entry = self.sections[fragment.section]
         if entry["doc"] is None:
             try:
-                self._store_page(entry,meta,fragment.index,fragment.data)
+                self._store_page(fragment.section,entry,meta,fragment.index,fragment.data)
             except ValueError as exc:
                 entry["retry_reason"] = str(exc)
                 raise
@@ -138,6 +152,8 @@ class CatalogCache:
             return False
         for section in SECTIONS:
             meta = self.manifest.get(section)
+            if section == "world_chat" and meta is None:
+                continue
             if not isinstance(meta, dict) or meta.get("status") == "updating":
                 return False
             if section == "merchant" and meta.get("status") == "closed" and meta.get("count") == 0:
@@ -149,7 +165,14 @@ class CatalogCache:
                 return False
         return True
 
-    def result(self, section, state, query, offset, limit):
+    def pop_pending_world_chat(self):
+        if not self._pending_world_chat:
+            return []
+        docs = list(self._pending_world_chat)
+        self._pending_world_chat.clear()
+        return docs
+
+    def result(self, section, state, query, offset, limit, allow_stale=False):
         result = {"section": section, "verified_at": state["observed_at"]}
         if section in ("group", "totems"):
             if section == "group":
@@ -173,14 +196,25 @@ class CatalogCache:
                 return {**result, "status": "unavailable", "reason": meta.get("reason")}
             entry = self.sections.get(section)
             if not meta.get("parts") or not entry or entry["doc"] is None:
-                result.update(status="synchronizing", received_pages=len(entry["parts"]) if entry and meta.get("parts") else 0,
-                              expected_pages=meta.get("parts"), revision=meta.get("revision"))
+                cached = self._last_ready.get(section) if allow_stale else None
+                if cached is None:
+                    result.update(status="synchronizing", received_pages=len(entry["parts"]) if entry and meta.get("parts") else 0,
+                                  expected_pages=meta.get("parts"), revision=meta.get("revision"))
+                    if entry and entry.get("retry_reason"):
+                        result["retry_reason"] = entry["retry_reason"]
+                    return result
+                doc = cached["doc"]
+                rows = doc["entries"]
+                result.update(status=doc["status"], info=doc["info"], observed_at=utc_time(cached["at"]),
+                              revision=cached["revision"], stale=True, updating_revision=meta.get("revision"),
+                              received_pages=len(entry["parts"]) if entry and meta.get("parts") else 0,
+                              expected_pages=meta.get("parts"))
                 if entry and entry.get("retry_reason"):
                     result["retry_reason"] = entry["retry_reason"]
-                return result
-            doc = entry["doc"]
-            rows = doc["entries"]
-            result.update(status=doc["status"], info=doc["info"], observed_at=utc_time(meta["at"]), revision=meta["revision"])
+            else:
+                doc = entry["doc"]
+                rows = doc["entries"]
+                result.update(status=doc["status"], info=doc["info"], observed_at=utc_time(meta["at"]), revision=meta["revision"])
             if section == "merchant" and doc["status"] == "closed":
                 result["hint"] = "与商人交谈并保持商店窗口打开。"
             if section == "professions" and doc["info"].get("unvisited"):

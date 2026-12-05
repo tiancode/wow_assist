@@ -209,7 +209,7 @@ local spellbook
 function GetNumSpellTabs() return 1 end
 function GetSpellTabInfo() return nil, nil, 0, #spellbook end
 function GetSpellBookItemInfo(index) return "SPELL", spellbook[index][2] end
-function GetSpellBookItemName(index) return spellbook[index][1] end
+function GetSpellBookItemName(index) return spellbook[index][1], spellbook[index][3] end
 
 Enum = { LuaCurveType = { Linear = 0 }, UnitIncomingHealClampMode = { MissingHealth = 0 } }
 AnchorUtil = { FlowDirection = { Left = "left", Right = "right", Up = "up" }, FlowLayoutAxis = { Horizontal = "horizontal" } }
@@ -267,6 +267,7 @@ local function login(options)
         CreateColorCurve = function() return { SetType = noop, AddPoint = noop } end,
     } or nil
     UnitInRange, UnitIsVisible = options.inRange, options.visible
+    UnitThreatSituation, C_UnitAuras, UnitDebuff, C_Secrets = options.threat, options.unitAuras, options.debuff, options.secrets
     UnitGUID = options.unitGUID or defaultGUID
     local addon = {}
     for line in io.lines(addonDirectory .. "/NaiMaAssist.toc") do
@@ -2115,6 +2116,7 @@ local function loadFreshAddon(options)
     NaiMaAssistDB, NaiMaAssistCharDB = options.db, options.saved
     CreateUnitHealPredictionCalculator, UnitGetDetailedHealPrediction, C_CurveUtil = nil, nil, nil
     UnitInRange, UnitIsVisible, UnitGUID = nil, nil, defaultGUID
+    UnitThreatSituation, C_UnitAuras, UnitDebuff, C_Secrets = options.threat, options.unitAuras, options.debuff, options.secrets
     local addon = {}
     for line in io.lines(addonDirectory .. "/NaiMaAssist.toc") do
         local file = line:match("^%s*([%w_]+%.lua)%s*$")
@@ -2227,6 +2229,825 @@ test("a parked raid button joining in combat expands and scales safely when drag
     fire("PLAYER_REGEN_ENABLED")
     assert(root:GetScale() > 0 and root:GetScale() <= 1)
     for i = 1, 3 do onScreen(cards["raid" .. i]) end
+end)
+
+test("NaiMaAssist.toc reports version 1.5.0", function()
+    local version
+    for line in io.lines(addonDirectory .. "/NaiMaAssist.toc") do
+        local matched = line:match("^##%s*Version:%s*(.-)%s*$")
+        if matched then version = matched end
+    end
+    assert(version == "1.5.0", "expected version 1.5.0, got " .. tostring(version))
+end)
+
+test("left-click macro resurrects dead teammates out of combat only when Ancestral Spirit is learned", function()
+    local book = {
+        { "治疗波", 331, "等级 1" }, { "治疗波", 913, "等级 4" },
+        { "次级治疗波", 8004 }, { "治疗链", 1064, "等级 1" },
+        { "消毒术", 526 }, { "祛病术", 2870 },
+    }
+    local card, addon = login({ spells = book })
+    assert(card.attributes.macrotext1 == "/cast [@party1,help,nodead] 治疗波")
+    assert(cards.raid1.attributes.macrotext1 == "/cast [@raid1,help,nodead] 治疗波")
+    assert(card.attributes["alt-macrotext1"] == "/cast [@party1,help,nodead] 治疗波(等级 4)")
+
+    -- Learn Ancestral Spirit (2008) after login.
+    book[#book + 1] = { "先祖之魂", 2008, "等级 1" }
+    fire("SPELLS_CHANGED")
+    assert(card.attributes.macrotext1 == "/cast [@party1,help,dead,nocombat] 先祖之魂; [@party1,help,nodead] 治疗波")
+    assert(cards.raid40.attributes.macrotext1 == "/cast [@raid40,help,dead,nocombat] 先祖之魂; [@raid40,help,nodead] 治疗波")
+    assert(card.attributes["alt-macrotext1"] == "/cast [@party1,help,nodead] 治疗波(等级 4)",
+        "downrank Alt+Left should remain healing-only")
+    assert(#addon.TrainingLessons(addon.resolvedBindings) == 5, "resurrect/downrank should not alter lesson count")
+    local legendFound = false
+    for _, region in ipairs(NaiMaAssistHelp.regions) do
+        if region.text and region.text:find("治疗波 / 先祖之魂", 1, true) then legendFound = true end
+    end
+    assert(legendFound, "help legend did not show Ancestral Spirit on left click")
+
+    -- Unlearning reverts left click back to the original healing-only macro.
+    book[#book] = nil
+    fire("SPELLS_CHANGED")
+    assert(card.attributes.macrotext1 == "/cast [@party1,help,nodead] 治疗波")
+
+    -- Localized spell names with embedded CR/LF are cleanly sanitized.
+    local localizedCard = login({
+        spells = { { "Healing\nWave", 331 }, { "Ancestral\r\nSpirit", 2008 } },
+        spellAPI = {
+            GetSpellName = function(id)
+                if id == 331 then return "Healing\nWave" end
+                if id == 2008 then return "Ancestral\r\nSpirit" end
+            end,
+        },
+    })
+    assert(localizedCard.attributes.macrotext1
+        == "/cast [@party1,help,dead,nocombat] AncestralSpirit; [@party1,help,nodead] HealingWave")
+end)
+
+test("downrank Alt bindings parse ranks, clamp to learned ranks, and ignore secret subNames", function()
+    local function restrictedOperation() error("Lua inspected a secret rank subName") end
+    local opaque = { __eq = restrictedOperation, __lt = restrictedOperation, __tostring = restrictedOperation }
+    local secretSub = setmetatable({}, opaque)
+
+    -- Player knows only Healing Wave ranks 1..3 (below default target 4) and Chain Heal rank 1.
+    local book = {
+        { "治疗波", 331, "等级 1" },
+        { "治疗波", 332, "等级 2" },
+        { "治疗波", 547, "等级 3" },
+        { "治疗波", 99999, secretSub },
+        { "治疗链", 1064, "等级 1" },
+    }
+    local card, addon = login({ spells = book })
+    issecretvalue = function(value) return rawequal(value, secretSub) end
+    fire("SPELLS_CHANGED")
+    assert(card.attributes["alt-type1"] == "macro")
+    assert(card.attributes["alt-macrotext1"] == "/cast [@party1,help,nodead] 治疗波(等级 3)",
+        "expected rank 4 default to clamp to highest learned rank 3")
+    assert(card.attributes["alt-type2"] == "macro")
+    assert(card.attributes["alt-macrotext2"] == "/cast [@party1,help,nodead] 治疗链(等级 1)")
+    assert(#addon.TrainingLessons(addon.resolvedBindings) == 2, "downrank bindings must not duplicate training lessons")
+
+    -- Learning Rank 4 upgrades Alt+Left automatically without changing saved settings.
+    book[#book + 1] = { "治疗波", 913, "等级 4" }
+    fire("SPELLS_CHANGED")
+    assert(card.attributes["alt-macrotext1"] == "/cast [@party1,help,nodead] 治疗波(等级 4)")
+
+    -- Sparse ranks: knowing Rank 1 and Rank 5 with target 4 clamps down to Rank 1, not up to Rank 5.
+    local sparse = addon.ResolveBindings("SHAMAN", { ["治疗波"] = 939 }, noop,
+        { ["治疗波"] = { [1] = "等级 1", [5] = "等级 5" } }, { wave = 4 })
+    local waveDown
+    for _, b in ipairs(sparse) do if b.downrankKey == "wave" then waveDown = b end end
+    assert(waveDown and waveDown.available and waveDown.rankSubName == "等级 1")
+    assert(addon.MakeMacro("party1", waveDown) == "/cast [@party1,help,nodead] 治疗波(等级 1)")
+
+    -- C_SpellBook API with English "Rank N" subName and secret subName handling.
+    local savedSpellBook, savedEnum = C_SpellBook, Enum
+    local ok, err = pcall(function()
+        Enum = {
+            LuaCurveType = savedEnum.LuaCurveType,
+            UnitIncomingHealClampMode = savedEnum.UnitIncomingHealClampMode,
+            SpellBookSpellBank = { Player = 0 },
+            SpellBookItemType = { Spell = 1, FutureSpell = 3 },
+        }
+        local items = {
+            { name = "Healing Wave", subName = "Rank 1", itemType = 1, spellID = 331, isPassive = false, isOffSpec = false },
+            { name = "Healing Wave", subName = "Rank 4", itemType = 1, spellID = 913, isPassive = false, isOffSpec = false },
+            { name = "Healing Wave", subName = secretSub, itemType = 1, spellID = 939, isPassive = false, isOffSpec = false },
+            { name = "Chain Heal", subName = "Rank 1", itemType = 1, spellID = 1064, isPassive = false, isOffSpec = false },
+            { name = "Ancestral Spirit", subName = "Rank 1", itemType = 3, spellID = 2008, isPassive = false, isOffSpec = false },
+        }
+        C_SpellBook = {
+            GetNumSpellBookSkillLines = function() return 1 end,
+            GetSpellBookSkillLineInfo = function() return { itemIndexOffset = 0, numSpellBookItems = #items } end,
+            GetSpellBookItemInfo = function(index) return items[index] end,
+            GetSpellBookItemName = function(index) return items[index].name, items[index].subName end,
+        }
+        local enCard = login({
+            spellAPI = {
+                GetSpellName = function(id)
+                    if id == 331 then return "Healing Wave" end
+                    if id == 1064 then return "Chain Heal" end
+                    if id == 2008 then return "Ancestral Spirit" end
+                end,
+            },
+        })
+        issecretvalue = function(value) return rawequal(value, secretSub) end
+        fire("SPELLS_CHANGED")
+        assert(enCard.attributes.macrotext1 == "/cast [@party1,help,nodead] Healing Wave",
+            "FutureSpell Ancestral Spirit should not bind resurrection")
+        assert(enCard.attributes["alt-macrotext1"] == "/cast [@party1,help,nodead] Healing Wave(Rank 4)")
+        assert(enCard.attributes["alt-macrotext2"] == "/cast [@party1,help,nodead] Chain Heal(Rank 1)")
+    end)
+    C_SpellBook, Enum = savedSpellBook, savedEnum
+    assert(ok, err)
+end)
+
+test("rank slash command configures wave/chain ranks, handles max/reset/invalid, queues during combat, and is safe before init", function()
+    local rankedBook = {
+        { "治疗波", 331, "等级 1" }, { "治疗波", 332, "等级 2" },
+        { "治疗波", 547, "等级 3" }, { "治疗波", 913, "等级 4" },
+        { "治疗波", 939, "等级 5" },
+        { "治疗链", 1064, "等级 1" }, { "治疗链", 10622, "等级 2" }, { "治疗链", 10623, "等级 3" },
+    }
+    local card = login({ spells = rankedBook })
+    messages = {}
+    SlashCmdList.NAIMAASSIST("help")
+    assert(table.concat(messages, "\n"):find("/naima rank", 1, true), "help did not document /naima rank")
+
+    assert(card.attributes["alt-macrotext1"] == "/cast [@party1,help,nodead] 治疗波(等级 4)")
+    assert(card.attributes["alt-macrotext2"] == "/cast [@party1,help,nodead] 治疗链(等级 1)")
+
+    messages = {}
+    SlashCmdList.NAIMAASSIST("rank")
+    assert(table.concat(messages, "\n"):find("治疗波", 1, true))
+
+    SlashCmdList.NAIMAASSIST("rank wave 2")
+    assert(NaiMaAssistCharDB.downranks and NaiMaAssistCharDB.downranks.wave == 2)
+    assert(card.attributes["alt-macrotext1"] == "/cast [@party1,help,nodead] 治疗波(等级 2)")
+
+    SlashCmdList.NAIMAASSIST("rank chain max")
+    assert(NaiMaAssistCharDB.downranks.chain == "max")
+    assert(card.attributes["alt-type2"] == "macro")
+    assert(card.attributes["alt-macrotext2"] == "/cast [@party1,help,nodead] 治疗链")
+
+    -- Invalid rank arguments are rejected without mutating saved state.
+    for _, bad in ipairs({ "wave 0", "wave -1", "wave nan", "wave inf", "wave 1.5", "wave abc", "bolt 2", "wave 4 extra" }) do
+        messages = {}
+        SlashCmdList.NAIMAASSIST("rank " .. bad)
+        assert(NaiMaAssistCharDB.downranks.wave == 2 and NaiMaAssistCharDB.downranks.chain == "max", "mutated on " .. bad)
+        assert(table.concat(messages, "\n"):find("用法：/naima rank", 1, true), "missing usage for " .. bad)
+        assert(#NaiMaAssistDB.errors == 0)
+    end
+
+    -- During combat lockdown, /naima rank persists the preference and queues binding refresh.
+    combat = true
+    fire("PLAYER_REGEN_DISABLED")
+    messages = {}
+    local combatWrites = countCalls({ "SetAttribute" }, function()
+        SlashCmdList.NAIMAASSIST("rank wave 4")
+        rangeTick()
+    end, Frame)
+    assert(combatWrites.SetAttribute == 0, "rank command wrote secure attributes during combat")
+    assert(NaiMaAssistCharDB.downranks.wave == 4)
+    assert(table.concat(messages, "\n"):find("脱战后生效", 1, true))
+    assert(card.attributes["alt-macrotext1"] == "/cast [@party1,help,nodead] 治疗波(等级 2)")
+
+    combat = false
+    fire("PLAYER_REGEN_ENABLED")
+    assert(card.attributes["alt-macrotext1"] == "/cast [@party1,help,nodead] 治疗波(等级 4)")
+
+    -- Reset single key and reset all.
+    SlashCmdList.NAIMAASSIST("rank chain reset")
+    assert(NaiMaAssistCharDB.downranks.chain == nil and NaiMaAssistCharDB.downranks.wave == 4)
+    assert(card.attributes["alt-macrotext2"] == "/cast [@party1,help,nodead] 治疗链(等级 1)")
+
+    SlashCmdList.NAIMAASSIST("rank reset")
+    assert(NaiMaAssistCharDB.downranks == nil)
+    assert(card.attributes["alt-macrotext1"] == "/cast [@party1,help,nodead] 治疗波(等级 4)")
+    assert(card.attributes["alt-macrotext2"] == "/cast [@party1,help,nodead] 治疗链(等级 1)")
+
+    -- Saved downranks persist across login.
+    local relogCard = login({ spells = rankedBook, saved = { downranks = { wave = 3, chain = "max" } } })
+    assert(relogCard.attributes["alt-macrotext1"] == "/cast [@party1,help,nodead] 治疗波(等级 3)")
+    assert(relogCard.attributes["alt-macrotext2"] == "/cast [@party1,help,nodead] 治疗链")
+
+    -- Without rank subtexts in spellbook, explicit /naima rank still binds fallback spell macros.
+    local plainCard = login({})
+    assert(plainCard.attributes["alt-type1"] == "none" and plainCard.attributes["alt-type2"] == "none")
+    SlashCmdList.NAIMAASSIST("rank wave 4")
+    SlashCmdList.NAIMAASSIST("rank chain max")
+    assert(plainCard.attributes["alt-type1"] == "macro" and plainCard.attributes["alt-macrotext1"] == "/cast [@party1,help,nodead] 治疗波")
+    assert(plainCard.attributes["alt-type2"] == "macro" and plainCard.attributes["alt-macrotext2"] == "/cast [@party1,help,nodead] 治疗链")
+
+    -- Safe before UI initialization (e.g. logged in during combat).
+    local addon = loadFreshAddon({ combat = true, spells = rankedBook, db = {}, saved = {} })
+    fire("ADDON_LOADED", "NaiMaAssist")
+    fire("PLAYER_LOGIN")
+    assert(not addon.initialized)
+    SlashCmdList.NAIMAASSIST("rank wave 3")
+    SlashCmdList.NAIMAASSIST("rank chain max")
+    assert(NaiMaAssistCharDB.downranks.wave == 3 and NaiMaAssistCharDB.downranks.chain == "max")
+    assert(#NaiMaAssistDB.errors == 0)
+    combat = false
+    fire("PLAYER_REGEN_ENABLED")
+    assert(addon.initialized)
+    assert(cards.party1.attributes["alt-macrotext1"] == "/cast [@party1,help,nodead] 治疗波(等级 3)")
+    assert(cards.party1.attributes["alt-macrotext2"] == "/cast [@party1,help,nodead] 治疗链")
+end)
+
+local function expectBorder(card, expectedState, expectedColor)
+    if not expectedState then
+        assert(card.alertState == nil and not card.alertBorder:IsShown(),
+            "expected alert border hidden, got " .. tostring(card.alertState))
+        return
+    end
+    assert(card.alertState == expectedState, "expected alertState " .. expectedState .. ", got " .. tostring(card.alertState))
+    assert(card.alertBorder:IsShown(), "expected alert border shown for " .. expectedState)
+    assert(#card.alertBorder.edges == 4, "expected 4 border edge textures")
+    for _, edge in ipairs(card.alertBorder.edges) do
+        assert(edge.color[1] == expectedColor[1] and edge.color[2] == expectedColor[2]
+            and edge.color[3] == expectedColor[3] and edge.color[4] == expectedColor[4],
+            "unexpected edge color for " .. expectedState)
+    end
+end
+
+test("OT threat border handles threat 3, 2, 0, secret values, throwing API, and unsupported threat events", function()
+    local threats = {}
+    local card, addon = login({ threat = function(unit) return threats[unit] end })
+    expectBorder(card, nil)
+
+    -- Red OT border for threat == 3 and orange border for threat == 2.
+    threats.party1 = 3
+    fire("UNIT_THREAT_SITUATION_UPDATE", "party1")
+    expectBorder(card, "aggro", addon.ALERT_COLORS.aggro)
+    -- Alert border must never intercept clicks on the card.
+    assert(clickTarget(card, .02, .5) == card and clickTarget(card, .98, .5) == card and clickTarget(card, .5, .98) == card)
+
+    threats.party1 = 2
+    fire("UNIT_THREAT_SITUATION_UPDATE", "party1")
+    expectBorder(card, "threat", addon.ALERT_COLORS.threat)
+
+    threats.party1 = 1
+    fire("UNIT_THREAT_SITUATION_UPDATE", "party1")
+    expectBorder(card, nil)
+
+    threats.party1 = 0
+    fire("UNIT_THREAT_SITUATION_UPDATE", "party1")
+    expectBorder(card, nil)
+
+    -- Nil unit argument refreshes all visible cards.
+    threats.player, threats.party1 = 2, 3
+    fire("UNIT_THREAT_SITUATION_UPDATE", nil)
+    expectBorder(cards.player, "threat", addon.ALERT_COLORS.threat)
+    expectBorder(card, "aggro", addon.ALERT_COLORS.aggro)
+
+    -- Secret threat return value and secret unit token never error or get inspected.
+    local function restrictedOperation() error("Lua inspected a secret threat value") end
+    local opaque = { __eq = restrictedOperation, __lt = restrictedOperation, __tostring = restrictedOperation }
+    local secretThreat, secretUnit = setmetatable({}, opaque), setmetatable({}, opaque)
+    issecretvalue = function(value) return rawequal(value, secretThreat) or rawequal(value, secretUnit) end
+    threats.party1 = secretThreat
+    fire("UNIT_THREAT_SITUATION_UPDATE", "party1")
+    expectBorder(card, nil)
+    fire("UNIT_THREAT_SITUATION_UPDATE", secretUnit)
+    assert(#NaiMaAssistDB.errors == 0)
+
+    -- Throwing UnitThreatSituation is safely caught via pcall.
+    UnitThreatSituation = function() error("threat API unavailable") end
+    fire("UNIT_THREAT_SITUATION_UPDATE", "party1")
+    expectBorder(card, nil)
+    assert(#NaiMaAssistDB.errors == 0)
+
+    -- Death clears active aggro border; revival restores it.
+    threats.party1 = 3
+    UnitThreatSituation = function(unit) return threats[unit] end
+    fire("UNIT_THREAT_SITUATION_UPDATE", "party1")
+    expectBorder(card, "aggro", addon.ALERT_COLORS.aggro)
+    dead = true
+    fire("UNIT_FLAGS", "party1")
+    expectBorder(card, nil)
+    dead = false
+    fire("UNIT_FLAGS", "party1")
+    expectBorder(card, "aggro", addon.ALERT_COLORS.aggro)
+
+    -- Client rejecting UNIT_THREAT_SITUATION_UPDATE event registration still loads and refreshes via ticks.
+    local origRegister = Frame.RegisterEvent
+    local ok, err = pcall(function()
+        Frame.RegisterEvent = function(self, event)
+            if event == "UNIT_THREAT_SITUATION_UPDATE" then
+                error("Attempt to register unknown event 'UNIT_THREAT_SITUATION_UPDATE'")
+            end
+            return origRegister(self, event)
+        end
+        local tickThreat = { party1 = 3 }
+        local tickCard, tickAddon = login({ threat = function(unit) return tickThreat[unit] end })
+        assert(listeners.UNIT_THREAT_SITUATION_UPDATE == nil and #NaiMaAssistDB.errors == 0)
+        expectBorder(tickCard, "aggro", tickAddon.ALERT_COLORS.aggro)
+        tickThreat.party1 = 2
+        rangeTick()
+        expectBorder(tickCard, "threat", tickAddon.ALERT_COLORS.threat)
+        tickThreat.party1 = 0
+        rangeTick()
+        expectBorder(tickCard, nil)
+    end)
+    Frame.RegisterEvent = origRegister
+    assert(ok, err)
+end)
+
+test("dispel border highlights Poison and Disease, obeys red OT priority, and ignores secret auras", function()
+    local threats, aurasByUnit = {}, {}
+    local unitAuras = {
+        GetAuraDataByIndex = function(unit, index, filter)
+            assert(filter == "HARMFUL|RAID")
+            local list = aurasByUnit[unit]
+            return list and list[index] or nil
+        end,
+    }
+    local card, addon = login({
+        threat = function(unit) return threats[unit] end,
+        unitAuras = unitAuras,
+    })
+    expectBorder(card, nil)
+
+    -- Non-Shaman debuffs (Magic/Curse) do not trigger a dispel border.
+    aurasByUnit.party1 = { { dispelName = "Magic" }, { dispelName = "Curse" } }
+    fire("UNIT_AURA", "party1")
+    expectBorder(card, nil)
+
+    -- Disease highlights gold; Poison highlights green (and wins over Disease).
+    aurasByUnit.party1 = { { dispelName = "Disease" } }
+    fire("UNIT_AURA", "party1")
+    expectBorder(card, "disease", addon.ALERT_COLORS.disease)
+
+    aurasByUnit.party1 = { { dispelName = "Disease" }, { dispelName = "Poison" } }
+    fire("UNIT_AURA", "party1")
+    expectBorder(card, "poison", addon.ALERT_COLORS.poison)
+
+    -- Priority: red OT (threat 3) overrides dispel; dispel overrides orange threat (threat 2).
+    threats.party1 = 3
+    fire("UNIT_THREAT_SITUATION_UPDATE", "party1")
+    expectBorder(card, "aggro", addon.ALERT_COLORS.aggro)
+
+    threats.party1 = 2
+    fire("UNIT_THREAT_SITUATION_UPDATE", "party1")
+    expectBorder(card, "poison", addon.ALERT_COLORS.poison)
+
+    aurasByUnit.party1 = { { dispelName = "Disease" } }
+    fire("UNIT_AURA", "party1")
+    expectBorder(card, "disease", addon.ALERT_COLORS.disease)
+
+    -- Clearing debuff falls back to active orange threat border, then clears when threat drops.
+    aurasByUnit.party1 = nil
+    fire("UNIT_AURA", "party1")
+    expectBorder(card, "threat", addon.ALERT_COLORS.threat)
+
+    threats.party1 = 0
+    fire("UNIT_THREAT_SITUATION_UPDATE", "party1")
+    expectBorder(card, nil)
+
+    -- Unchanged alert state does not redundantly rewrite edge colors on ticks.
+    aurasByUnit.party1 = { { dispelName = "Poison" } }
+    fire("UNIT_AURA", "party1")
+    expectBorder(card, "poison", addon.ALERT_COLORS.poison)
+    local colorWrites = countCalls({ "SetColorTexture" }, function()
+        for i = 1, 10 do rangeTick() end
+    end, Frame)
+    assert(colorWrites.SetColorTexture == 0, "redundant SetColorTexture writes on steady alert border")
+
+    -- Secret aura table, secret dispelName, secret unit token, and C_Secrets.ShouldAurasBeSecret are safely ignored.
+    local function restrictedOperation() error("Lua inspected a secret aura value") end
+    local opaque = {
+        __index = restrictedOperation,
+        __eq = restrictedOperation,
+        __lt = restrictedOperation,
+        __tostring = restrictedOperation,
+    }
+    local secretAura = setmetatable({}, opaque)
+    local secretDispel = setmetatable({}, opaque)
+    local secretUnit = setmetatable({}, opaque)
+    issecretvalue = function(value)
+        return rawequal(value, secretAura) or rawequal(value, secretDispel) or rawequal(value, secretUnit)
+    end
+
+    aurasByUnit.party1 = { secretAura }
+    fire("UNIT_AURA", "party1")
+    expectBorder(card, nil)
+
+    aurasByUnit.party1 = { { dispelName = secretDispel }, { dispelName = "Poison" } }
+    fire("UNIT_AURA", "party1")
+    expectBorder(card, "poison", addon.ALERT_COLORS.poison)
+
+    fire("UNIT_AURA", secretUnit)
+    assert(#NaiMaAssistDB.errors == 0)
+
+    local auraReads = 0
+    C_UnitAuras.GetAuraDataByIndex = function() auraReads = auraReads + 1; return nil end
+    C_Secrets = { ShouldAurasBeSecret = function() return true end }
+    fire("UNIT_AURA", "party1")
+    expectBorder(card, nil)
+    assert(auraReads == 0, "read auras despite C_Secrets.ShouldAurasBeSecret() == true")
+
+    -- Legacy UnitDebuff fallback works when C_UnitAuras is absent.
+    local legacyDebuffs = { party1 = { { "毒液", "icon", 1, "Poison" } } }
+    local legacyCard, legacyAddon = login({
+        debuff = function(unit, index, filter)
+            assert(filter == "RAID")
+            local entry = legacyDebuffs[unit] and legacyDebuffs[unit][index]
+            if entry then return unpack(entry) end
+        end,
+    })
+    expectBorder(legacyCard, "poison", legacyAddon.ALERT_COLORS.poison)
+    legacyDebuffs.party1 = { { "瘟疫", "icon", 1, "Disease" } }
+    fire("UNIT_AURA", "party1")
+    expectBorder(legacyCard, "disease", legacyAddon.ALERT_COLORS.disease)
+    legacyDebuffs.party1 = nil
+    fire("UNIT_AURA", "party1")
+    expectBorder(legacyCard, nil)
+end)
+
+test("40-card OnTick checks ShouldAurasBeSecret once per tick, skips GetAuraDataByIndex when unchanged, and refreshes dispel once on flip", function()
+    local aurasSecret = false
+    local secretChecks, auraReads, threatChecks = 0, 0, 0
+    local aurasByUnit = {
+        raid7 = { { dispelName = "Poison" } },
+        raid12 = { { dispelName = "Disease" } },
+    }
+    local threats = { raid3 = 3 }
+    local _, addon = login({
+        raidSize = 40,
+        instanceType = "raid",
+        threat = function(unit)
+            threatChecks = threatChecks + 1
+            return threats[unit]
+        end,
+        unitAuras = {
+            GetAuraDataByIndex = function(unit, index, filter)
+                assert(filter == "HARMFUL|RAID")
+                auraReads = auraReads + 1
+                local list = aurasByUnit[unit]
+                return list and list[index] or nil
+            end,
+        },
+        secrets = {
+            ShouldAurasBeSecret = function()
+                secretChecks = secretChecks + 1
+                return aurasSecret
+            end,
+        },
+    })
+    expectBorder(cards.raid3, "aggro", addon.ALERT_COLORS.aggro)
+    expectBorder(cards.raid7, "poison", addon.ALERT_COLORS.poison)
+    expectBorder(cards.raid12, "disease", addon.ALERT_COLORS.disease)
+
+    -- Steady ticks check ShouldAurasBeSecret once per tick, poll threat, and never call GetAuraDataByIndex.
+    secretChecks, auraReads, threatChecks = 0, 0, 0
+    for i = 1, 5 do rangeTick() end
+    assert(secretChecks == 5, "expected 1 ShouldAurasBeSecret per tick, got " .. secretChecks)
+    assert(auraReads == 0, "expected 0 GetAuraDataByIndex calls on steady ticks, got " .. auraReads)
+    assert(threatChecks == 200, "expected threat polled on 40 cards x 5 ticks, got " .. threatChecks)
+
+    -- Flipping false -> true checks ShouldAurasBeSecret once, reads 0 auras, and clears dispel borders.
+    aurasSecret = true
+    secretChecks, auraReads = 0, 0
+    rangeTick()
+    assert(secretChecks == 1, "expected 1 ShouldAurasBeSecret on flip to secret, got " .. secretChecks)
+    assert(auraReads == 0, "expected 0 GetAuraDataByIndex when auras became secret, got " .. auraReads)
+    expectBorder(cards.raid7, nil)
+    expectBorder(cards.raid12, nil)
+    expectBorder(cards.raid3, "aggro", addon.ALERT_COLORS.aggro)
+
+    -- Subsequent ticks while still secret do not re-trigger dispel scans.
+    rangeTick()
+    assert(secretChecks == 2 and auraReads == 0)
+
+    -- Flipping true -> false checks ShouldAurasBeSecret once and refreshes all 40 cards' dispel state once.
+    aurasByUnit.raid7 = { { dispelName = "Disease" } }
+    aurasByUnit.raid12 = nil
+    aurasSecret = false
+    secretChecks, auraReads = 0, 0
+    rangeTick()
+    assert(secretChecks == 1, "expected 1 ShouldAurasBeSecret on flip to public, got " .. secretChecks)
+    assert(auraReads == 41, "expected one full 40-card dispel refresh (41 index reads), got " .. auraReads)
+    expectBorder(cards.raid7, "disease", addon.ALERT_COLORS.disease)
+    expectBorder(cards.raid12, nil)
+
+    -- Following ticks go right back to zero aura reads.
+    secretChecks, auraReads = 0, 0
+    for i = 1, 3 do rangeTick() end
+    assert(secretChecks == 3 and auraReads == 0)
+
+    -- Secret or throwing ShouldAurasBeSecret safely flips to secret once without errors.
+    local secretBool = {}
+    issecretvalue = function(value) return rawequal(value, secretBool) end
+    C_Secrets.ShouldAurasBeSecret = function()
+        secretChecks = secretChecks + 1
+        return secretBool
+    end
+    secretChecks, auraReads = 0, 0
+    rangeTick()
+    assert(secretChecks == 1 and auraReads == 0)
+    expectBorder(cards.raid7, nil)
+    C_Secrets.ShouldAurasBeSecret = function() error("secret check failed") end
+    rangeTick()
+    assert(#NaiMaAssistDB.errors == 0)
+end)
+
+test("ShowAllSpellRanks=0 resolves lower ranks via IsSpellKnown, IsPlayerSpell, C_SpellBook.IsSpellKnown, GetSpellSubtext and template synthesis", function()
+    local savedIsSpellKnown, savedIsPlayerSpell = IsSpellKnown, IsPlayerSpell
+    local savedGetSpellSubtext, savedSpellBook, savedEnum = GetSpellSubtext, C_SpellBook, Enum
+    local savedIsSecret = issecretvalue
+    local ok, err = pcall(function()
+        -- Collapsed spellbook (ShowAllSpellRanks = 0): only max learned rank of each spell appears in tabs.
+        local collapsedBook = {
+            { "治疗波", 10396, "等级 9" },
+            { "次级治疗波", 8004, "等级 6" },
+            { "治疗链", 10623, "等级 3" },
+            { "消毒术", 526 },
+            { "祛病术", 2870 },
+        }
+        local knownIDs = {
+            [331] = true, [332] = true, [547] = true, [913] = true, [939] = true,
+            [959] = true, [8005] = true, [10395] = true, [10396] = true,
+            [1064] = true, [10622] = true, [10623] = true,
+        }
+        IsSpellKnown = function(id) return knownIDs[id] == true end
+        IsPlayerSpell = nil
+        GetSpellSubtext = function(id)
+            if id == 913 then return "等级 4" end
+            if id == 1064 then return "等级 1" end
+            return ""
+        end
+        local card = login({ spells = collapsedBook })
+        assert(card.attributes["alt-type1"] == "macro")
+        assert(card.attributes["alt-macrotext1"] == "/cast [@party1,help,nodead] 治疗波(等级 4)")
+        assert(card.attributes["alt-type2"] == "macro")
+        assert(card.attributes["alt-macrotext2"] == "/cast [@party1,help,nodead] 治疗链(等级 1)")
+
+        -- Lower ranks without GetSpellSubtext synthesize cleanly from the spellbook's "等级 9" / "等级 3" template.
+        SlashCmdList.NAIMAASSIST("rank wave 6")
+        assert(card.attributes["alt-macrotext1"] == "/cast [@party1,help,nodead] 治疗波(等级 6)")
+        SlashCmdList.NAIMAASSIST("rank chain 2")
+        assert(card.attributes["alt-macrotext2"] == "/cast [@party1,help,nodead] 治疗链(等级 2)")
+        -- Unlearned Rank 10 (AQ20 book 25357) clamps to highest learned Rank 9.
+        SlashCmdList.NAIMAASSIST("rank wave 10")
+        assert(card.attributes["alt-macrotext1"] == "/cast [@party1,help,nodead] 治疗波(等级 9)")
+
+        -- Pure template synthesis with English "Rank N" and IsPlayerSpell fallback (no GetSpellSubtext API).
+        IsSpellKnown = nil
+        IsPlayerSpell = function(id) return knownIDs[id] == true end
+        GetSpellSubtext = nil
+        local enCard = login({
+            spells = {
+                { "Healing Wave", 10396, "Rank 9" },
+                { "Chain Heal", 10623, "Rank 3" },
+            },
+            spellAPI = {
+                GetSpellName = function(id)
+                    if id == 331 then return "Healing Wave" end
+                    if id == 1064 then return "Chain Heal" end
+                end,
+            },
+        })
+        assert(enCard.attributes["alt-macrotext1"] == "/cast [@party1,help,nodead] Healing Wave(Rank 4)")
+        assert(enCard.attributes["alt-macrotext2"] == "/cast [@party1,help,nodead] Chain Heal(Rank 1)")
+
+        -- Throwing/secret IsSpellKnown falls through to C_SpellBook.IsSpellKnown + C_Spell.GetSpellSubtext,
+        -- even when the spellbook entry omitted subName entirely.
+        local secretVal = {}
+        IsSpellKnown = function() error("IsSpellKnown unavailable") end
+        IsPlayerSpell = function() return secretVal end
+        GetSpellSubtext = function() return secretVal end
+        local items = {
+            { name = "治疗波", itemType = 1, spellID = 10396, isPassive = false, isOffSpec = false },
+            { name = "治疗链", itemType = 1, spellID = 10623, isPassive = false, isOffSpec = false },
+        }
+        Enum = {
+            LuaCurveType = savedEnum.LuaCurveType,
+            UnitIncomingHealClampMode = savedEnum.UnitIncomingHealClampMode,
+            SpellBookSpellBank = { Player = 0 },
+            SpellBookItemType = { Spell = 1 },
+        }
+        C_SpellBook = {
+            GetNumSpellBookSkillLines = function() return 1 end,
+            GetSpellBookSkillLineInfo = function() return { itemIndexOffset = 0, numSpellBookItems = #items } end,
+            GetSpellBookItemInfo = function(index) return items[index] end,
+            GetSpellBookItemName = function(index) return items[index].name, nil end,
+            IsSpellKnown = function(id) return knownIDs[id] == true end,
+        }
+        local modernCard = login({
+            spellAPI = {
+                GetSpellSubtext = function(id)
+                    if id == 913 then return "等级 4" end
+                    if id == 1064 then return "等级 1" end
+                    return nil
+                end,
+            },
+        })
+        issecretvalue = function(value) return rawequal(value, secretVal) end
+        fire("SPELLS_CHANGED")
+        assert(modernCard.attributes["alt-macrotext1"] == "/cast [@party1,help,nodead] 治疗波(等级 4)")
+        assert(modernCard.attributes["alt-macrotext2"] == "/cast [@party1,help,nodead] 治疗链(等级 1)")
+        -- Backfilled ranks synthesized from discovered C_Spell.GetSpellSubtext template also work.
+        SlashCmdList.NAIMAASSIST("rank wave 2")
+        assert(modernCard.attributes["alt-macrotext1"] == "/cast [@party1,help,nodead] 治疗波(等级 2)")
+        assert(#NaiMaAssistDB.errors == 0)
+    end)
+    IsSpellKnown, IsPlayerSpell = savedIsSpellKnown, savedIsPlayerSpell
+    GetSpellSubtext, C_SpellBook, Enum = savedGetSpellSubtext, savedSpellBook, savedEnum
+    issecretvalue = savedIsSecret
+    assert(ok, err)
+end)
+
+test("C_SpellBook falls back to bank 0 and item.name/item.subName when GetSpellBookItemName returns empty, nil or secret", function()
+    local savedSpellBook, savedEnum, savedIsSecret = C_SpellBook, Enum, issecretvalue
+    local ok, err = pcall(function()
+        local secretName, secretSub = {}, {}
+        Enum = {
+            LuaCurveType = savedEnum.LuaCurveType,
+            UnitIncomingHealClampMode = savedEnum.UnitIncomingHealClampMode,
+        }
+        local items = {
+            { name = "治疗波", subName = "等级 4", spellID = 913, isPassive = false, isOffSpec = false },
+            { name = "治疗链", subName = "等级 1", spellID = 1064, isPassive = false, isOffSpec = false },
+            { name = "次级治疗波", subName = nil, spellID = 8004, isPassive = false, isOffSpec = false },
+        }
+        C_SpellBook = {
+            GetNumSpellBookSkillLines = function() return 1 end,
+            GetSpellBookSkillLineInfo = function() return { itemIndexOffset = 0, numSpellBookItems = #items } end,
+            GetSpellBookItemInfo = function(index, bank)
+                assert(bank == 0, "expected fallback bank 0 when Enum.SpellBookSpellBank is missing")
+                return items[index]
+            end,
+            GetSpellBookItemName = function(index, bank)
+                assert(bank == 0, "expected fallback bank 0 in GetSpellBookItemName")
+                if index == 1 then return "", "" end
+                if index == 2 then return nil, nil end
+                return secretName, secretSub
+            end,
+        }
+        local card = login({})
+        issecretvalue = function(value) return rawequal(value, secretName) or rawequal(value, secretSub) end
+        fire("SPELLS_CHANGED")
+        assert(card.attributes.macrotext1 == "/cast [@party1,help,nodead] 治疗波")
+        assert(card.attributes["alt-macrotext1"] == "/cast [@party1,help,nodead] 治疗波(等级 4)")
+        assert(card.attributes["alt-macrotext2"] == "/cast [@party1,help,nodead] 治疗链(等级 1)")
+        assert(card.attributes.macrotext2 == "/cast [@party1,help,nodead] 次级治疗波")
+        assert(#NaiMaAssistDB.errors == 0)
+    end)
+    C_SpellBook, Enum, issecretvalue = savedSpellBook, savedEnum, savedIsSecret
+    assert(ok, err)
+end)
+
+test("helpPanel anchors coach dynamically below wrapped legend and adjusts height without overlap", function()
+    local book = {
+        { "治疗波", 331, "等级 1" }, { "治疗波", 913, "等级 4" },
+        { "次级治疗波", 8004 }, { "治疗链", 1064, "等级 1" },
+        { "消毒术", 526 }, { "祛病术", 2870 }, { "先祖之魂", 2008, "等级 1" },
+    }
+    login({ spells = book })
+    local legendRegion, coachRegion
+    for _, region in ipairs(NaiMaAssistHelp.regions) do
+        if region.text and region.text:find("治疗波 / 先祖之魂", 1, true) then legendRegion = region end
+        if region.text and region.text:find("先保自己稳坦克", 1, true) then coachRegion = region end
+    end
+    assert(legendRegion and coachRegion, "missing legend or coach font string in helpPanel")
+    assert(legendRegion.width == 244, "legend width should be 244, got " .. tostring(legendRegion.width))
+    assert(coachRegion.width == 244, "coach width should be 244")
+    assert(coachRegion.point[1] == "TOPLEFT" and coachRegion.point[2] == legendRegion
+        and coachRegion.point[3] == "BOTTOMLEFT" and coachRegion.point[4] == 0 and coachRegion.point[5] == -10,
+        "coach should anchor to legend BOTTOMLEFT with (0, -10)")
+    assert(NaiMaAssistHelp:GetHeight() >= 360, "helpPanel height too short: " .. tostring(NaiMaAssistHelp:GetHeight()))
+
+    -- Dynamic height recomputation via GetStringHeight grows for tall wrapped text and obeys 360px minimum.
+    local legendHeight, coachHeight = 180, 150
+    legendRegion.GetStringHeight = function() return legendHeight end
+    coachRegion.GetStringHeight = function() return coachHeight end
+    SlashCmdList.NAIMAASSIST("rank wave 1")
+    assert(NaiMaAssistHelp:GetHeight() >= 11 + 180 + 10 + 150 + 72,
+        "helpPanel did not expand for tall legend+coach: " .. tostring(NaiMaAssistHelp:GetHeight()))
+
+    legendHeight, coachHeight = 60, 80
+    SlashCmdList.NAIMAASSIST("rank wave 4")
+    assert(NaiMaAssistHelp:GetHeight() == 360,
+        "helpPanel dropped below minimum 360: " .. tostring(NaiMaAssistHelp:GetHeight()))
+end)
+
+test("math.huge and invalid ranks are rejected everywhere and BindingChanged updates unlearned spell names", function()
+    local cachedNames = {}
+    local _, addon = login({
+        spells = { spells[1] },
+        spellAPI = { GetSpellName = function(id) return cachedNames[id] end },
+    })
+
+    -- ParseSpellRank rejects math.huge (overflowing digits), out-of-range (>99), and 0.
+    assert(addon.ParseSpellRank("等级 " .. ("9"):rep(400)) == nil, "ParseSpellRank accepted math.huge")
+    assert(addon.ParseSpellRank("Rank 100") == nil, "ParseSpellRank accepted rank > 99")
+    assert(addon.ParseSpellRank("Rank 0") == nil, "ParseSpellRank accepted rank 0")
+    assert(addon.ParseSpellRank("Rank 99") == 99)
+
+    -- ResolveBindings rejects math.huge / NaN / invalid saved ranks and does NOT mark them explicitly configured.
+    local known = { ["治疗波"] = 331, ["治疗链"] = 1064 }
+    for _, badDownranks in ipairs({
+        { wave = math.huge, chain = 0 / 0 },
+        { wave = 100, chain = -1 },
+        { wave = 1.5, chain = "invalid" },
+    }) do
+        local resolved = addon.ResolveBindings("SHAMAN", known, noop, {}, badDownranks)
+        local waveDown, chainDown
+        for _, b in ipairs(resolved) do
+            if b.downrankKey == "wave" then waveDown = b end
+            if b.downrankKey == "chain" then chainDown = b end
+        end
+        assert(waveDown and waveDown.targetRank == 4 and not waveDown.available,
+            "invalid wave rank was accepted or marked explicitly configured")
+        assert(chainDown and chainDown.targetRank == 1 and not chainDown.available,
+            "invalid chain rank was accepted or marked explicitly configured")
+    end
+
+    -- DownrankStatus rejects math.huge and invalid saved values, reporting defaults instead of "inf 级".
+    NaiMaAssistCharDB.downranks = { wave = math.huge, chain = 100 }
+    messages = {}
+    SlashCmdList.NAIMAASSIST("rank")
+    local status = table.concat(messages, "\n")
+    assert(not status:find("inf", 1, true) and not status:find("100", 1, true),
+        "DownrankStatus printed invalid saved rank: " .. status)
+    assert(status:find("4 级（默认）", 1, true) and status:find("1 级（默认）", 1, true))
+    NaiMaAssistCharDB.downranks = nil
+
+    -- BindingChanged refreshes legend when an unlearned spell's localized name finishes caching.
+    local legendRegion
+    for _, region in ipairs(NaiMaAssistHelp.regions) do
+        if region.text and region.text:find("治疗链（未学）", 1, true) then legendRegion = region end
+    end
+    assert(legendRegion, "expected unlearned Chain Heal fallback name in legend")
+    cachedNames[1064] = "Chain Heal"
+    local writes = countCalls({ "SetAttribute" }, function()
+        fire("SPELLS_CHANGED")
+    end, Frame, function(frame) return frame.unit ~= nil end)
+    assert(writes.SetAttribute == 0, "unlearned spell name update should not rewrite unchanged attributes")
+    assert(legendRegion.text:find("Chain Heal（未学）", 1, true),
+        "legend did not update unlearned localized spell name: " .. tostring(legendRegion.text))
+    assert(not legendRegion.text:find("治疗链（未学）", 1, true))
+end)
+
+test("MakeMacro omits Ancestral Spirit on player, hidden cards clear alert borders, and revival re-reads live alert state", function()
+    local threats, aurasByUnit = {}, {}
+    local book = {
+        { "治疗波", 331, "等级 1" }, { "治疗波", 913, "等级 4" },
+        { "先祖之魂", 2008, "等级 1" },
+    }
+    local card, addon = login({
+        spells = book,
+        threat = function(unit) return threats[unit] end,
+        unitAuras = {
+            GetAuraDataByIndex = function(unit, index)
+                local list = aurasByUnit[unit]
+                return list and list[index] or nil
+            end,
+        },
+    })
+
+    -- Player card never attempts self-resurrection; teammates still get Ancestral Spirit.
+    assert(cards.player.attributes.macrotext1 == "/cast [@player,help,nodead] 治疗波",
+        "player macro should omit Ancestral Spirit: " .. tostring(cards.player.attributes.macrotext1))
+    assert(addon.MakeMacro("player", addon.resolvedBindings[1]) == "/cast [@player,help,nodead] 治疗波")
+    assert(card.attributes.macrotext1 == "/cast [@party1,help,dead,nocombat] 先祖之魂; [@party1,help,nodead] 治疗波")
+
+    -- Hiding a card clears cached threat/dispel state and hides its alert border.
+    threats.party1 = 3
+    aurasByUnit.party1 = { { dispelName = "Poison" } }
+    fire("UNIT_THREAT_SITUATION_UPDATE", "party1")
+    fire("UNIT_AURA", "party1")
+    expectBorder(card, "aggro", addon.ALERT_COLORS.aggro)
+    card:Hide()
+    assert(card.threatLevel == nil and card.dispelType == nil, "hidden card kept stale threat/dispel")
+    expectBorder(card, nil)
+
+    -- Showing restores live state; dying clears border; revival re-reads live threat/dispel (not stale pre-death cache).
+    card:Show()
+    expectBorder(card, "aggro", addon.ALERT_COLORS.aggro)
+    dead = true
+    fire("UNIT_FLAGS", "party1")
+    expectBorder(card, nil)
+    -- Threat and poison clear while dead without firing UNIT_THREAT_SITUATION_UPDATE / UNIT_AURA.
+    threats.party1 = 0
+    aurasByUnit.party1 = nil
+    dead = false
+    fire("UNIT_FLAGS", "party1")
+    expectBorder(card, nil)
+    assert(card.threatLevel == nil and card.dispelType == nil, "revival reused stale pre-death alert fields")
+
+    -- Revival also picks up live debuffs that changed while dead.
+    aurasByUnit.party1 = { { dispelName = "Poison" } }
+    fire("UNIT_AURA", "party1")
+    expectBorder(card, "poison", addon.ALERT_COLORS.poison)
+    dead = true
+    fire("UNIT_FLAGS", "party1")
+    expectBorder(card, nil)
+    aurasByUnit.party1 = { { dispelName = "Disease" } }
+    dead = false
+    fire("UNIT_FLAGS", "party1")
+    expectBorder(card, "disease", addon.ALERT_COLORS.disease)
 end)
 
 if failures > 0 then os.exit(1) end

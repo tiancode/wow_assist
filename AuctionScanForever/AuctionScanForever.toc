@@ -1,9 +1,11 @@
 ## Interface: 16001
 ## Title: 拍卖行扫描 | Auction Scan
-## Notes: 手动扫描当前拍卖行，在本地保存挂单价格和数量。
-## Version: 1.0.4
+## Notes: 手动扫描当前拍卖行，在本地保存挂单价格和数量，并在物品提示中显示拍卖行参考价格。
+## Version: 1.1.0
 ## SavedVariables: AuctionScanForeverDB
 ## IconTexture: Interface\Icons\INV_Misc_Coin_01
 ItemLinks.lua
 Snapshot.lua
+PriceData.lua
+PriceTooltip.lua
 Scanner.lua

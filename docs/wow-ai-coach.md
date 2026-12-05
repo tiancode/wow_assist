@@ -19,21 +19,23 @@ cd ~/Games/wow_assist
 wow_mcp/.venv/bin/python wow_mcp/lan_http.py --host 192.168.1.33
 ```
 
-在远端 MCP 客户端添加 **Streamable HTTP** 服务，地址填 `http://192.168.1.33:8765/mcp`。在游戏电脑上打开 `~/.config/wow-mcp/http-token`，把里面的一行复制到客户端的 Bearer Token 栏。如果客户端要求自定义请求头，名称填 `Authorization`，值填 `Bearer ` 加令牌（中间一个空格）。用 `wow_status` 检查连接，用 `wow_player_state` 读取角色。此地址提供 MCP 协议，截图和扫码都在运行游戏的电脑上完成。[MCP 传输规范](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)
+在远端 MCP 客户端添加 **Streamable HTTP** 服务，地址填 `http://192.168.1.33:8765/mcp`。认证方式选「无」。用 `wow_status` 检查连接，用 `wow_player_state` 读取角色。此地址提供 MCP 协议，截图和扫码都在运行游戏的电脑上完成。[MCP 传输规范](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)
 
-HTTP 明文传输，适用于可信局域网。如果游戏电脑的局域网 IP 发生变化，请同步更新启动命令的 `--host` 和远端客户端的 URL。
+HTTP 明文传输，适用于可信局域网。默认仅允许绑定私网或回环 IPv4 地址（拒绝直接暴露到公网地址，除非显式传入 `--allow-public`）。如果游戏电脑的局域网 IP 发生变化，请同步更新启动命令的 `--host` 和远端客户端的 URL。
 
 ## 工具
 
 | 工具 | 回答的问题 | 数据与时效 |
 | --- | --- | --- |
 | `wow_player_state` | 我有多少法力、四系图腾还剩多久、队友有哪些减益、我在哪、正在打谁？ | 优先播出当前角色和团队的快照。目标采样间隔为一秒，大快照播完当前批次再采下一份。追踪摘要显示前三项，坐标使用地图百分比。 |
-| `wow_collection` | 按名字或 ID 查自己的任务、装备、库存、技能、配方、商店，或单独查队友和图腾。 | 高频数据取本次快照。大型清单分批收齐后支持筛选、分页，附采样时间、版本和可用状态。 |
+| `wow_collection` | 按名字或 ID 查自己的任务、装备、库存、技能、配方、商店、大脚世界频道最近喊话（`world_chat`），或单独查队友和图腾。 | 高频数据取本次快照。大型清单分批收齐后支持筛选、分页，附采样时间、版本和可用状态。 |
+| `wow_world_chat_history` | 最近世界频道谁喊过某个副本、物品或任务？ | 查询本机 SQLite（默认 `data/world_chat.sqlite3`，可用 `WOW_MCP_WORLD_CHAT_DB` 指定）中按 `(自然日, 发言人, 内容)` 自动去重归档的大脚世界频道历史聊天，支持关键词、发言人和最近分钟数筛选（`minutes=0` 或省略返回全部历史），可在游戏关闭时调用；若近期写入失败会附 `last_ingest_error`。 |
+| `wow_world_chat_analytics` | 最近世界频道哪些副本/活动最热闹？某件物品或服务大概什么价？ | 基于本机世界频道 SQLite 归档实时统计：`mode="summary"` 汇总近 60 分钟热门副本/团本/战场/周常活动与组队/交易/闲聊占比；`mode="prices"` 按关键词提取近 24 小时金币报价（含最低/中位/最高价及买卖意向）；`minutes=0` 统计全部历史。 |
 | `wow_screenshot` | 我屏幕上的任务说明、地图、背包或提示框写了什么？ | 默认取调用时的游戏窗口，返回图片和取帧时间。显式传 `source="saved"` 才读取游戏保存的最近截图，并附文件修改时间。 |
 | `wow_recent_combat` | 刚才谁打断了什么技能、造成了多少伤害或治疗、谁倒下了？ | 读取最新战斗日志末尾 512 KiB 内的完整事件，包含伤害（含过量/暴击）、治疗（含过量/暴击）、未命中、环境伤害、打断、驱散与击杀。可按事件类型、名字过滤。游戏内 `/combatlog` 可开启记录，客户端写盘会有延迟。 |
 | `wow_search`、`wow_details` | 这个任务、NPC、物品或配方是什么？ | 用中文关键词搜索，再用结果里的编号取详情，例如 `item:12359`。 |
 | `wow_route`、`wow_lore` | 两个地点怎么走？赶路时能讲讲这里的故事吗？ | 路线可传阵营，故事查询采用无限服时间线，公开数据由无限图鉴提供。 |
-| `wow_status` | MCP 找到了客户端、插件、截图和日志吗？ | 检查本机文件及其时间，可在游戏关闭时调用。 |
+| `wow_status` | MCP 找到了客户端、插件、截图和日志吗？ | 检查本机文件及其时间，可在游戏关闭时调用；若世界频道 SQLite 写入异常也会附 `last_ingest_error`。 |
 
 公开资料工具只向无限图鉴发送该次查询的游戏词、记录编号或地点。截图和角色状态由本地工具返回给调用它们的 harness。资料回答应保留结果附带的来源和页面链接。[无限图鉴接入说明](https://wuxianwow.com/ai)
 
@@ -47,12 +49,13 @@ HTTP 明文传输，适用于可信局域网。如果游戏电脑的局域网 IP
 | `spells` | 已学技能、等级和被动标记，合并同一版技能书对应的本次冷却；公共冷却单独在 `gcd` 返回。ready 表示采样时没有活动冷却，实际施法还取决于法力、距离等。 |
 | `professions` | `info.professions` 列出已学专业和技能点，`entries` 列出已确认学会的配方、产物、材料选项、需求及采样时可制作数。打开自己的各个专业页可补全。本次登录中已读的专业各自保留采样时间。 |
 | `merchant` | 与当前商人交互时的商品、每组价格（铜）、每组数量、库存及额外货币或物品费用。窗口关闭后返回 closed。 |
+| `world_chat` | 大脚世界频道最近 20 位不重复发言人的最新喊话（按时间倒序）。插件侧自动去除颜色与超链接转义、剔除 ASCII 控制字符并做合法 UTF-8 清洗截断（单条正文最多 120 字节，发言人最多 64 字节）；同发言人再次喊话会顶替其旧条目。`/wowmcp off` 时立即清空并停止记录。收齐后在捕获锁外自动去重写入本机 SQLite 归档。 |
 
 例如查询背包饮水可用 `wow_collection(section="inventory", query="水")`。默认每次返回 30 条，使用 `next_offset` 继续翻页。比较装备可取 `equipment` 和 `inventory` 中同一栏位的属性。配方的 `craftable_at_scan` 与材料持有量对应专业采样时刻，背包变化后可结合最新库存复核。
 
-清单由背包、装备、任务、技能和交互窗口的变化触发采集。每份实时快照带当前清单索引。脱战时至少播两帧实时数据再穿插一页清单，战斗时至少五帧。任务日志或商人窗口首次就绪及内容变化时，插件优先播一遍新版页面，每连播两页穿插一页可用的其他清单。常规轮播按清单轮流各出一页，每个清单各自维护页码，避免大清单阻塞其他小清单。
+清单由背包、装备、任务、技能、交互窗口和 `CHAT_MSG_CHANNEL`（大脚世界频道）的变化触发采集。每份实时快照带当前清单索引。脱战时至少播两帧实时数据再穿插一页清单，战斗时至少五帧。任务日志或商人窗口首次就绪及内容变化时，插件优先播一遍新版页面；`world_chat` 则按 15 秒节流生成新版，并在有内容更新时执行**双轮优先发包**以提高高频刷屏下的收齐率（优先页每连播两页仍穿插一页可用的其他清单）。常规轮播按清单轮流各出一页，每个清单各自维护页码，避免大清单阻塞其他小清单。
 
-MCP 服务启动后持续读取二维码，未打开游戏时自动退避重试（最长每 4 秒一次），有查询或清单尚未收齐时，每次取帧的目标间隔为 65 毫秒。闲置超过 15 秒且清单已同步时，单页实时快照每半秒取帧，多页快照约每 90 毫秒取帧。最近一次完整快照达到 4 秒时恢复快速采样。它在内存里暂存最多 256 个先于索引到达的分片，按角色会话、清单版本与索引匹配。查询直接读取有效快照。首次同步可用 `wait_seconds` 等待，默认 15 秒，最多 45 秒。`synchronizing` 附已收页数，可以在同一连接继续。分片齐全、条数和校验和一致后才返回。客户端隐藏的字段保持未知。`partial` 表示客户端目前只提供部分资料。[无限服客户端 API 索引](https://github.com/reckhou/WoWBlzCode/blob/main/index/Forever/functions.txt)
+MCP 服务启动后持续读取二维码，未打开游戏时自动退避重试（最长每 4 秒一次），有查询或清单尚未收齐时，每次取帧的目标间隔为 65 毫秒。闲置超过 15 秒且清单已同步时，单页实时快照每半秒取帧，多页快照约每 90 毫秒取帧。最近一次完整快照达到 4 秒时恢复快速采样。它在内存里暂存最多 256 个先于索引到达的分片，按角色会话、清单版本与索引匹配。查询直接读取有效快照。首次同步可用 `wait_seconds` 等待，默认 15 秒，最多 45 秒。`synchronizing` 附已收页数，可以在同一连接继续。对于更新频繁的 `world_chat`，若新版仍在同步且等待超过 4 秒，MCP 会自动返回上次已收齐的**旧缓存兜底**（标记 `stale: true` 并附 `updating_revision` 与同步进度）。每次 `world_chat` 完整收齐后，MCP 自动通过 WAL 模式写入本机 SQLite（默认 `data/world_chat.sqlite3`，可用 `WOW_MCP_WORLD_CHAT_DB` 覆盖），按 `(自然日, 发言人, 消息文本)` 去重并累加重复喊话次数 `seen_count`，供 `wow_world_chat_history` 与 `wow_world_chat_analytics`（`summary` 热门副本/活动统计、`prices` 金币报价提取）随时查询。分片齐全、条数和校验和一致后才返回。客户端隐藏的字段保持未知。`partial` 表示客户端目前只提供部分资料。[无限服客户端 API 索引](https://github.com/reckhou/WoWBlzCode/blob/main/index/Forever/functions.txt)
 
 ## 实时数据如何到达 harness
 
@@ -68,4 +71,4 @@ MCP 用 XComposite 读取游戏窗口，用 ZXing-C++ 识别二维码。后台�
 
 从图形会话运行 `uv run --script /绝对路径/wow_mcp/server.py` 即可启动同一个标准 stdio 服务。脚本声明了 Python 依赖。harness 的配置可将 `uv` 设为 command，把 `run`、`--script`、脚本绝对路径作为 args。实时窗口功能使用 Linux X11/XWayland，其余平台可使用公开资料、日志和已保存截图。[服务端入口](../wow_mcp/server.py)
 
-客户端目录默认为当前用户游戏目录下的 `Games/battlenet/drive_c/Program Files (x86)/World of Warcraft/_forever_`。可用 `WOW_CLIENT_DIR` 指定其他安装目录。直接启动时让 harness 传入图形会话的 `DISPLAY` 和 `XAUTHORITY`。游戏在另一显示器时可指定 `WOW_DISPLAY`。找到多个魔兽窗口时，工具会列出可供 `WOW_WINDOW_ID` 选择的编号。使用本机 systemd 配置时，额外变量可作为 `--setenv=名称=值` 加在 Python 路径之前。
+客户端目录默认为当前用户游戏目录下的 `Games/battlenet/drive_c/Program Files (x86)/World of Warcraft/_forever_`。可用 `WOW_CLIENT_DIR` 指定其他安装目录，用 `WOW_MCP_WORLD_CHAT_DB` 指定世界频道 SQLite 归档路径（默认为仓库下的 `data/world_chat.sqlite3`）。直接启动时让 harness 传入图形会话的 `DISPLAY` 和 `XAUTHORITY`。游戏在另一显示器时可指定 `WOW_DISPLAY`。找到多个魔兽窗口时，工具会列出可供 `WOW_WINDOW_ID` 选择的编号。使用本机 systemd 配置时，额外变量可作为 `--setenv=名称=值` 加在 Python 路径之前。

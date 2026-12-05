@@ -326,3 +326,54 @@ class CollectionTests(unittest.TestCase):
                                     "professions": {"status": "unavailable", "revision": 99, "parts": 0, "reason": "err"}}}
         sync.observe(unavail_dir)
         self.assertTrue(sync.is_synced())
+
+    def test_world_chat_collection_filtering_and_throttle(self):
+        cache, state = self.read_phase("world_chat_first")
+        chat1 = cache.result("world_chat", state, "", 0, 10)
+        self.assertEqual(chat1["status"], "ready")
+        self.assertEqual(chat1["info"]["channel"], "大脚世界频道")
+        self.assertEqual(chat1["total"], 1)
+        self.assertEqual(chat1["entries"][0]["sender"], "张三")
+        self.assertEqual(chat1["entries"][0]["text"], "[自然的拥抱] 黑石深渊来1奶")
+
+        # Simulate a newer world_chat revision announced before its pages arrive.
+        next_state = self.phases["world_chat_second"][0]
+        cache.observe(next_state["catalog"])
+        syncing = cache.result("world_chat", next_state, "", 0, 10)
+        self.assertEqual(syncing["status"], "synchronizing")
+        stale = cache.result("world_chat", next_state, "", 0, 10, allow_stale=True)
+        self.assertEqual(stale["status"], "ready")
+        self.assertTrue(stale["stale"])
+        self.assertEqual(stale["revision"], chat1["revision"])
+        self.assertEqual(stale["updating_revision"], next_state["catalog"]["manifest"]["world_chat"][0])
+        self.assertEqual(stale["entries"], chat1["entries"])
+
+        cache, state = self.read_phase("world_chat_second", cache)
+        chat2 = cache.result("world_chat", state, "", 0, 10)
+        self.assertEqual(chat2["total"], 2)
+        self.assertEqual([e["sender"] for e in chat2["entries"]], ["张三", "李四"])
+        self.assertTrue(chat2["entries"][0]["text"].startswith("黑石深渊竞技场来DPS"))
+        self.assertLessEqual(len(chat2["entries"][0]["text"].encode("utf-8")), 120)
+        self.assertEqual(cache.result("world_chat", state, "玛拉顿", 0, 10)["matched"], 1)
+        self.assertEqual(cache.result("world_chat", state, "黑石深渊", 0, 10)["matched"], 1)
+
+        # Popping buffered world_chat docs returns completed revisions and clears the buffer.
+        pending = cache.pop_pending_world_chat()
+        self.assertEqual(len(pending), 2)
+        self.assertEqual(cache.pop_pending_world_chat(), [])
+        self.assertFalse(hasattr(cache, "has_stale"))
+
+        # Hardened cleanChatText preserves non-color |cn text, strips control chars, and trims after UTF-8 cleanup.
+        cache, state = self.read_phase("world_chat_hardened", cache)
+        hardened = cache.result("world_chat", state, "", 0, 10)
+        self.assertEqual(hardened["entries"][0]["sender"], "王五")
+        self.assertEqual(hardened["entries"][0]["text"], "|cn not a color: 保留文本")
+        self.assertEqual(len(cache.pop_pending_world_chat()), 1)
+
+        # Direct on_world_chat callback still works without buffering in pending queue.
+        received = []
+        cb_cache = CatalogCache(on_world_chat=received.append)
+        self.read_phase("world_chat_hardened", cb_cache)
+        self.assertEqual(len(received), 1)
+        self.assertEqual(received[0]["entries"][0]["sender"], "王五")
+        self.assertEqual(cb_cache.pop_pending_world_chat(), [])

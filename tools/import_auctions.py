@@ -1505,6 +1505,29 @@ def main(argv: list[str] | None = None) -> int:
         help="若相同 snapshot_key + scannedAt 已存在，强制覆盖重建该快照。",
     )
     parser.add_argument(
+        "--export-prices",
+        action="store_true",
+        help="导入完成后自动从数据库导出 AuctionScanForever/PriceData.lua 供游戏内物品提示使用。",
+    )
+    parser.add_argument(
+        "--prices-out",
+        type=Path,
+        default=None,
+        help="配合 --export-prices 指定导出的 Lua 文件路径（默认：AuctionScanForever/PriceData.lua）。",
+    )
+    parser.add_argument(
+        "--prices-days",
+        type=int,
+        default=7,
+        help="配合 --export-prices 指定历史价格窗口天数（默认：7）。",
+    )
+    parser.add_argument(
+        "--prices-market",
+        type=str,
+        default=None,
+        help="配合 --export-prices 指定导出的 market_key（传 all 可合并全部市场；默认在单市场导入时使用本次市场）。",
+    )
+    parser.add_argument(
         "--quiet",
         action="store_true",
         help="静默模式，仅在出错时输出。",
@@ -1527,6 +1550,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     conn = open_database(args.db)
+    seen_markets: set[str] = set()
     try:
         for path in files:
             warnings: list[str] = []
@@ -1537,6 +1561,9 @@ def main(argv: list[str] | None = None) -> int:
                 force=args.force,
                 warnings=warnings,
             )
+            for res in file_results:
+                if res.action != "unchanged_file" and res.market_key:
+                    seen_markets.add(res.market_key)
             for warn in warnings:
                 print(f"警告：{path}: {warn}", file=sys.stderr)
             if not args.quiet:
@@ -1577,6 +1604,33 @@ def main(argv: list[str] | None = None) -> int:
             f"累计 {stats['snap_count']} 份快照，物品字典 {stats['catalog_count']} 种 | "
             f"时间范围：{span} | 耗时 {elapsed:.2f}s"
         )
+
+    if args.export_prices:
+        try:
+            from tools.auction_prices import DEFAULT_OUT as DEFAULT_PRICES_OUT, export_price_data
+        except ImportError:
+            from auction_prices import DEFAULT_OUT as DEFAULT_PRICES_OUT, export_price_data
+        out_path = args.prices_out if args.prices_out is not None else DEFAULT_PRICES_OUT
+        prices_market = args.prices_market
+        if prices_market is None and len(seen_markets) == 1:
+            prices_market = next(iter(seen_markets))
+        try:
+            export_res = export_price_data(
+                args.db,
+                out_path,
+                days=args.prices_days,
+                market=prices_market,
+            )
+        except (FileNotFoundError, ValueError, sqlite3.Error) as exc:
+            print(f"错误：导出价格表失败：{exc}", file=sys.stderr)
+            return 1
+        if not args.quiet:
+            size_kb = export_res.out_path.stat().st_size / 1024.0
+            market_note = f"，市场：{export_res.market}" if export_res.market else ""
+            print(
+                f"已导出价格表：{export_res.out_path}（{size_kb:.1f} KiB）| "
+                f"{export_res.item_count} 种物品 / {export_res.snapshot_count} 份快照（窗口 {export_res.days} 天{market_note}）"
+            )
     return 0
 
 

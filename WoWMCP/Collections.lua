@@ -261,3 +261,99 @@ function collectors.merchant(step)
     end
     return doc, pendingIDs
 end
+
+local WORLD_CHANNEL = "大脚世界频道"
+local MAX_WORLD_CHAT = 20
+local MAX_WORLD_CHAT_BYTES = 120
+local worldChatLog = {}
+
+local function sanitizeUtf8(s, maxBytes)
+    local out, n, i, len = {}, 0, 1, #s
+    while i <= len do
+        local b1 = s:byte(i)
+        local step
+        if b1 >= 0x20 and b1 < 0x7F then
+            step = 1
+        elseif b1 >= 0xC2 and b1 <= 0xDF and i + 1 <= len then
+            local b2 = s:byte(i + 1)
+            if b2 >= 0x80 and b2 <= 0xBF then step = 2 end
+        elseif b1 >= 0xE0 and b1 <= 0xEF and i + 2 <= len then
+            local b2, b3 = s:byte(i + 1), s:byte(i + 2)
+            if b2 >= 0x80 and b2 <= 0xBF and b3 >= 0x80 and b3 <= 0xBF
+                and not (b1 == 0xE0 and b2 < 0xA0)
+                and not (b1 == 0xED and b2 >= 0xA0) then
+                step = 3
+            end
+        elseif b1 >= 0xF0 and b1 <= 0xF4 and i + 3 <= len then
+            local b2, b3, b4 = s:byte(i + 1), s:byte(i + 2), s:byte(i + 3)
+            if b2 >= 0x80 and b2 <= 0xBF and b3 >= 0x80 and b3 <= 0xBF and b4 >= 0x80 and b4 <= 0xBF
+                and not (b1 == 0xF0 and b2 < 0x90)
+                and not (b1 == 0xF4 and b2 >= 0x90) then
+                step = 4
+            end
+        end
+        if step then
+            if maxBytes and n + step > maxBytes then break end
+            out[#out + 1] = s:sub(i, i + step - 1)
+            n = n + step
+            i = i + step
+        else
+            i = i + 1
+        end
+    end
+    return table.concat(out)
+end
+
+local function cleanChatText(s)
+    s = s:gsub("|cn[%w_]+:", ""):gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")
+    s = s:gsub("|H[^|]+|h(.-)|h", "%1")
+    s = s:gsub("%s+", " "):gsub("[%z\001-\031\127]+", "")
+    s = s:gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
+    s = sanitizeUtf8(s, MAX_WORLD_CHAT_BYTES)
+    s = s:gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
+    return s
+end
+
+function M.recordWorldChat(text, sender, channelName, channelBaseName, at)
+    text, sender = public(text), public(sender)
+    channelName, channelBaseName = public(channelName), public(channelBaseName)
+    if type(text) ~= "string" or text == "" then return false end
+    local matched = channelBaseName == WORLD_CHANNEL
+        or (type(channelName) == "string" and channelName:find(WORLD_CHANNEL, 1, true) ~= nil)
+    if not matched then return false end
+    local cleaned = cleanChatText(text)
+    if cleaned == "" then return false end
+    sender = type(sender) == "string" and (sanitizeUtf8(sender, 64):gsub("^%s+", ""):gsub("%s+$", "")) or ""
+    if sender ~= "" then
+        for i = #worldChatLog, 1, -1 do
+            if worldChatLog[i].sender == sender then
+                table.remove(worldChatLog, i)
+            end
+        end
+    end
+    local entry = {
+        at = type(at) == "number" and at or (M.now and M.now() or read(GetServerTime) or time()),
+        sender = sender,
+        text = cleaned,
+    }
+    table.insert(worldChatLog, 1, entry)
+    if #worldChatLog > MAX_WORLD_CHAT then
+        table.remove(worldChatLog)
+    end
+    return true
+end
+
+function M.clearWorldChat()
+    worldChatLog = {}
+end
+
+function collectors.world_chat()
+    local doc = document("ready")
+    doc.info.channel = WORLD_CHANNEL
+    doc.info.max_messages = MAX_WORLD_CHAT
+    for i = 1, #worldChatLog do
+        local m = worldChatLog[i]
+        doc.entries[#doc.entries+1] = {at = m.at, sender = m.sender, text = m.text}
+    end
+    return doc
+end

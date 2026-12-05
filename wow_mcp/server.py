@@ -8,6 +8,7 @@ import base64
 from contextlib import closing, contextmanager
 from io import BytesIO
 import json
+import sqlite3
 from threading import Event, Lock, Thread
 import time
 from typing import Annotated, Any, Literal
@@ -23,13 +24,15 @@ from addon_state import Fragment, LiveFrames, decode_state, read_panel
 from catalog import CatalogCache
 from game_files import client_dir, file_info, log_file, recent_events, saved_frame, screenshot_file, utc_time
 from game_window import WindowCapture, live_frame
+from world_chat_db import WorldChatStore
 
 
-server = MCPServer("wow-infinite", version="2.3.4", instructions=(
+server = MCPServer("wow-infinite", version="2.4.0", instructions=(
     "为玩《魔兽世界：无限》的玩家提供只读查询。角色、位置、目标、战斗和追踪任务优先用 wow_player_state。"
-    "本人蓝量、图腾和队伍也在实时快照中。完整任务、物品、技能、配方和商人用 wow_collection，"
-    "synchronizing 表示还在收集同一版分片。需要看界面时用 wow_screenshot。区分实时窗口、旧截图、日志和公开资料。"
-    "闲聊可直接回答。公开资料查询仅传游戏名词、记录编号或游戏地点，回答保留资料来源链接。"
+    "本人蓝量、图腾和队伍也在实时快照中。完整任务、物品、技能、配方、商人和大脚世界频道最近喊话（world_chat）用 wow_collection，"
+    "synchronizing 表示还在收集同一版分片。检索历史世界频道聊天用 wow_world_chat_history，"
+    "统计热门副本组队或提取世界频道金币报价用 wow_world_chat_analytics。需要看界面时用 wow_screenshot。"
+    "区分实时窗口、旧截图、日志和公开资料。闲聊可直接回答。公开资料查询仅传游戏名词、记录编号或游戏地点，回答保留资料来源链接。"
 ))
 LOCAL = ToolAnnotations(read_only_hint=True, open_world_hint=False)
 PUBLIC = ToolAnnotations(read_only_hint=True, open_world_hint=True)
@@ -41,6 +44,7 @@ _panel_box = None
 _last_crop_bytes = None
 _capture_lock = Lock()
 _fixed_capture_finished = None
+_world_chat_store = WorldChatStore()
 _catalog = CatalogCache()
 _live_frames = LiveFrames()
 _sampling = False
@@ -75,10 +79,21 @@ def _wait_interruptible(stop, delay):
         stop.wait(min(0.05, remaining))
 
 
+def _pop_pending_world_chat():
+    pop = getattr(_catalog, "pop_pending_world_chat", None)
+    return pop() if pop is not None else []
+
+
+def _flush_world_chat(docs):
+    for doc in docs:
+        _world_chat_store.ingest_doc(doc)
+
+
 def _sample_loop(stop):
     global _sample_error, _sample_state, _consecutive_errors
     with closing(WindowCapture()) as capture:
         while not stop.is_set():
+            pending_chat = []
             with _capture_lock:
                 try:
                     started = time.monotonic()
@@ -99,15 +114,26 @@ def _sample_loop(stop):
                         _sample_state = None
                         _sample_error = str(exc)
                     delay = min(4.0, 0.25 * (2 ** min(_consecutive_errors - 1, 4)))
+                finally:
+                    pending_chat = _pop_pending_world_chat()
+            if pending_chat:
+                _flush_world_chat(pending_chat)
             _wait_interruptible(stop, delay)
 
 @server.tool(annotations=LOCAL)
 def wow_status() -> dict[str, Any]:
     """检查本机无限服目录、最近战斗日志和游戏截图的文件时间。安装状态与在线状态是独立的。"""
     directory = client_dir()
-    return {"client_dir": str(directory), "wow_executable_found": (directory / "Wow.exe").is_file(),
-            "addon_installed": (directory / "Interface/AddOns/WoWMCP/WoWMCP.toc").is_file(),
-            "latest_combat_log": file_info(log_file()), "latest_saved_screenshot": file_info(screenshot_file())}
+    result: dict[str, Any] = {
+        "client_dir": str(directory),
+        "wow_executable_found": (directory / "Wow.exe").is_file(),
+        "addon_installed": (directory / "Interface/AddOns/WoWMCP/WoWMCP.toc").is_file(),
+        "latest_combat_log": file_info(log_file()),
+        "latest_saved_screenshot": file_info(screenshot_file()),
+    }
+    if _world_chat_store.last_error is not None:
+        result["last_ingest_error"] = _world_chat_store.last_error
+    return result
 
 
 @server.tool(annotations=LOCAL)
@@ -191,22 +217,30 @@ def _capture_state(capture=None):
 def _state_poll():
     global _fixed_capture_finished
     requested_at = time.monotonic_ns()
-    with _capture_lock:
-        if _sampling:
-            if _sample_error:
-                raise ValueError(_sample_error)
-            yield _live_frames.current(time.time()) if _live_frames.session else _sample_state
-            return
-        # A fixed QR frame decoded while this poll was waiting has already
-        # advanced the shared assemblers. Recheck the sample's age for this caller.
-        if _fixed_capture_finished is not None and requested_at < _fixed_capture_finished:
-            state = _live_frames.current(time.time())
-        else:
-            _fixed_capture_finished = None
-            state = _capture_state()
-            if _live_frames.session is not None:
-                _fixed_capture_finished = time.monotonic_ns()
-        yield state
+    pending_chat = []
+    try:
+        with _capture_lock:
+            if _sampling:
+                if _sample_error:
+                    raise ValueError(_sample_error)
+                yield _live_frames.current(time.time()) if _live_frames.session else _sample_state
+                return
+            # A fixed QR frame decoded while this poll was waiting has already
+            # advanced the shared assemblers. Recheck the sample's age for this caller.
+            if _fixed_capture_finished is not None and requested_at < _fixed_capture_finished:
+                state = _live_frames.current(time.time())
+            else:
+                _fixed_capture_finished = None
+                try:
+                    state = _capture_state()
+                finally:
+                    pending_chat = _pop_pending_world_chat()
+                if _live_frames.session is not None:
+                    _fixed_capture_finished = time.monotonic_ns()
+            yield state
+    finally:
+        if pending_chat:
+            _flush_world_chat(pending_chat)
 
 
 @server.tool(annotations=LOCAL)
@@ -238,17 +272,18 @@ def wow_player_state() -> dict[str, Any]:
 
 
 @server.tool(annotations=LOCAL)
-def wow_collection(section: Literal["group", "totems", "quests", "inventory", "equipment", "spells", "professions", "merchant"],
+def wow_collection(section: Literal["group", "totems", "quests", "inventory", "equipment", "spells", "professions", "merchant", "world_chat"],
                    query: Annotated[str, Field(max_length=100)] = "",
                    offset: Annotated[int, Field(ge=0)] = 0, limit: Annotated[int, Field(ge=1, le=100)] = 30,
                    wait_seconds: Annotated[int, Field(ge=0, le=45)] = 15) -> dict[str, Any]:
     """查询玩家自己的完整清单，可按中文名、物品或技能 ID 过滤及分页。spells 附本次公开冷却，
-    professions 附专业与配方材料，merchant 仅指当前商人。未收齐分片时返回进度，可在同一连接继续查询。"""
+    professions 附专业与配方材料，merchant 仅指当前商人，world_chat 为大脚世界频道最近消息（按时间倒序）。未收齐分片时返回进度，可在同一连接继续查询。"""
     global _last_activity
     started = time.monotonic()
     _last_activity = started
     _wake.set()
     deadline = started + wait_seconds
+    stale_deadline = started + min(wait_seconds, 4) if section == "world_chat" else None
     try:
         while True:
             with _state_poll() as state:
@@ -258,13 +293,46 @@ def wow_collection(section: Literal["group", "totems", "quests", "inventory", "e
                     result = {"section":section,"status":"synchronizing","stage":"live",
                               "received_pages":len(_live_frames.parts)}
                 else:
-                    result = _catalog.result(section, state, query, offset, limit)
+                    allow_stale = stale_deadline is not None and time.monotonic() >= stale_deadline
+                    result = _catalog.result(section, state, query, offset, limit, allow_stale=allow_stale)
                 interval = .065 if _live_frames.session else .5
             remaining = deadline - time.monotonic()
             if result["status"] != "synchronizing" or remaining <= 0:
                 return result
             time.sleep(min(interval, remaining))
     except (OSError, ValueError) as exc:
+        raise ToolError(str(exc)) from exc
+
+
+@server.tool(annotations=LOCAL)
+def wow_world_chat_history(query: Annotated[str, Field(max_length=100)] = "",
+                           sender: Annotated[str, Field(max_length=80)] = "",
+                           minutes: Annotated[int | None, Field(ge=0, le=43200)] = None,
+                           offset: Annotated[int, Field(ge=0)] = 0,
+                           limit: Annotated[int, Field(ge=1, le=200)] = 50) -> dict[str, Any]:
+    """查询已去重存入本机 SQLite（data/world_chat.sqlite3）的大脚世界频道历史聊天，支持按关键词、发言人和最近分钟数过滤；minutes 传 0 或省略表示查询全部历史。"""
+    try:
+        return _world_chat_store.query(query=query, sender=sender, minutes=minutes, limit=limit, offset=offset)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise ToolError(str(exc)) from exc
+
+
+@server.tool(annotations=LOCAL)
+def wow_world_chat_analytics(mode: Literal["summary", "prices"] = "summary",
+                             query: Annotated[str, Field(max_length=100)] = "",
+                             minutes: Annotated[int | None, Field(ge=0, le=43200)] = None,
+                             limit: Annotated[int, Field(ge=1, le=50)] = 15) -> dict[str, Any]:
+    """统计本机世界频道归档（data/world_chat.sqlite3）。mode='summary' 统计热门副本/团本/战场与喊话分类（默认近 60 分钟），
+    mode='prices' 按 query 提取物品或服务金币报价及买卖意向（默认近 1440 分钟）；minutes 传 0 表示统计全部历史。"""
+    try:
+        if mode == "prices":
+            if not query.strip():
+                raise ValueError("mode='prices' 时必须提供 query 关键词。")
+            window = 1440 if minutes is None else minutes
+            return _world_chat_store.price_quotes(query=query, minutes=window, limit=limit)
+        window = 60 if minutes is None else minutes
+        return _world_chat_store.summary(minutes=window, top_n=limit)
+    except (OSError, ValueError, sqlite3.Error) as exc:
         raise ToolError(str(exc)) from exc
 
 

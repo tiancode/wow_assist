@@ -2,11 +2,25 @@
 
 适用于《魔兽世界：无限》。与拍卖师交谈，点拍卖窗口标题栏上红色关闭键左边的 **扫描拍卖行**。保持窗口打开，等聊天框提示扫描完成，再输入 `/reload` 或正常退出角色，游戏就会写入账号目录下的 `WTF/Account/<账号>/SavedVariables/AuctionScanForever.lua`。
 
-也可以用 `/ahscan` 开始，`/ahscan stop` 停止，`/ahscan status` 查看进度、最近一次完整记录和扫描冷却。每次点击只发一次全量查询。本插件的两次请求至少间隔 15 分钟，服务器仍可能因其他拍卖插件的请求而限流。中途关闭窗口、停止扫描或等待超时，都会保留之前的完整记录。
+也可以用 `/ahscan` 开始，`/ahscan stop` 停止，`/ahscan status` 查看进度、最近一次完整记录和扫描冷却，`/ahscan tooltip [on|off]` 开关物品提示中的拍卖行参考价格（默认开启，持久化保存在 `AuctionScanForeverDB.tooltipEnabled`）。每次点击只发一次全量查询。本插件的两次请求至少间隔 15 分钟，服务器仍可能因其他拍卖插件的请求而限流。中途关闭窗口、停止扫描或等待超时，都会保留之前的完整记录。
 
 按钮百分比表示本轮已检查的挂单比例。缺少物品资料时，插件会按不同物品 ID 分批请求加载，再回到同一批次的原挂单位置补读。其他插件在读取期间发起新的全量查询时，本次读取会停止，以免两份行情混在一起。
 
 对已经保存的最近一次扫描，输入 `/ahscan links` 可以在任意地点补上基础物品名称和链接。该命令只查询游戏物品资料，不占拍卖行扫描冷却。输入 `/ahscan status` 可看进度，`/ahscan stop` 可中止，再次执行只补剩余的物品。完成后输入 `/reload` 或正常退出角色写入文件。
+
+## 物品提示参考价与本地行情工具
+
+悬停查看背包、装备、聊天链接等物品提示时，插件会按以下优先级显示参考价格：
+
+1. **游戏内最近扫描**：按当前大区/区服或模式/阵营匹配 `AuctionScanForeverDB.snapshots` 中最近一份快照（非中立地区优先主城拍卖行，位置不可用时回退 `latestKey`），优先匹配归一化物品变体并合并普通物品未链挂单，显示 `拍卖行最新一口: <单价> (挂单 N / 件数 M)`。
+2. **本地历史导出数据**：读取 `PriceData.lua`（`addon.PriceHistory[itemID]`），显示 `近7天参考价: 最新 <latestMin> / 中位 <medianMin>`。
+3. **整组总价**：悬停堆叠数量大于 1 的物品时，额外显示 `整组 xN: <总价>`。
+
+本地配套工具（在项目根目录执行）：
+
+- 导入扫描记录并导出提示价格表：`python3 tools/import_auctions.py --export-prices`
+- 单独导出近 7 天价格表到 `AuctionScanForever/PriceData.lua`：`python3 tools/auction_prices.py export --days 7`
+- 按中文名关键字或物品 ID 查询本地历史价格走势：`python3 tools/auction_prices.py query <关键字或物品ID> --days 30 --limit 10`
 
 ## 本地数据
 

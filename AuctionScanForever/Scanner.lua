@@ -59,6 +59,7 @@ local function finish(scan)
     local key, unassigned = addon.SnapshotKey(snapshot)
     db.snapshots[key] = snapshot
     db.latestKey = key
+    if addon.InvalidatePriceCache then addon.InvalidatePriceCache() end
     stopScan()
     local message = ("扫描完成，共 %d 条挂单、%d 件物品。"):format(snapshot.listings, snapshot.quantity)
     if unassigned then
@@ -372,6 +373,25 @@ SlashCmdList.AUCTIONSCANFOREVER = function(message)
         showStatus()
     elseif command == "links" then
         repairSavedLinks()
+    elseif command == "tooltip" or command:match("^tooltip%s+") then
+        if not db then
+            say("本地数据库格式无法识别，请保留已有文件。")
+            return
+        end
+        local arg = command:match("^tooltip%s+(%S+)$")
+        if command == "tooltip" then
+            db.tooltipEnabled = not (db.tooltipEnabled ~= false)
+            say(db.tooltipEnabled and "物品提示价格显示已开启。" or "物品提示价格显示已关闭。")
+        elseif arg == "on" then
+            db.tooltipEnabled = true
+            say("物品提示价格显示已开启。")
+        elseif arg == "off" then
+            db.tooltipEnabled = false
+            say("物品提示价格显示已关闭。")
+        else
+            local state = db.tooltipEnabled ~= false and "已开启" or "已关闭"
+            say("用法：/ahscan tooltip [on|off]（当前：" .. state .. "）。")
+        end
     elseif command == "stop" then
         if archiveJob then
             stopArchive()
@@ -382,6 +402,6 @@ SlashCmdList.AUCTIONSCANFOREVER = function(message)
             say("当前没有进行中的扫描。")
         end
     else
-        say("/ahscan 开始扫描，/ahscan links 补全上次存档的基础链接，/ahscan status 查看进度，/ahscan stop 停止。")
+        say("/ahscan 开始扫描，/ahscan links 补全上次存档的基础链接，/ahscan status 查看进度，/ahscan tooltip [on|off] 开关提示价格，/ahscan stop 停止。")
     end
 end

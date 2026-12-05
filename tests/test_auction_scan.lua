@@ -34,7 +34,7 @@ local function auctionPanel()
     return {level = 10, NineSlice = {level = 500}, TitleContainer = {level = 510}, CloseButton = {level = 510}}
 end
 
-local function client(saved, alreadyOpen)
+local function client(saved, alreadyOpen, setupEnv)
     local c = {
         clock = 1800000000, cpu = 0, cpuStep = 0, calls = 0, reads = 0, ready = true,
         zone = "奥格瑞玛", map = 1454, realm = "测试服", faction = "Horde", region = 5,
@@ -108,7 +108,9 @@ local function client(saved, alreadyOpen)
         local original = api[method]
         api[method] = function(...) original(...); callback(...) end
     end
+    if setupEnv then setupEnv(env, c) end
     local ns = {}
+    c.addon = ns
     local declared = false
     for line in io.lines(root .. "/" .. name .. ".toc") do
         line = line:gsub("\r$", "")
@@ -767,6 +769,818 @@ test("incomplete market labels keep separate latest slots and cannot replace kno
     equal(c:latest().items["item:2589"].minUnitBuyoutCopper, 25)
     equal(c.db.snapshots[allianceKey].items["item:2589"].minUnitBuyoutCopper, 30)
     equal(c.db.snapshots[knownKey], known)
+end)
+
+local function stripColors(text)
+    return (text or ""):gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")
+end
+
+local function makeTooltip(env, tipName)
+    local tip = {
+        name = tipName,
+        lines = {},
+        hooks = {},
+        forbidden = false,
+    }
+    local function syncFontStrings()
+        if not tip.name or not env then return end
+        for i = 1, 20 do
+            local line = tip.lines[i]
+            if line then
+                env[tip.name .. "TextLeft" .. i] = {GetText = function() return line.left end}
+                env[tip.name .. "TextRight" .. i] = {GetText = function() return line.right end}
+            else
+                env[tip.name .. "TextLeft" .. i] = nil
+                env[tip.name .. "TextRight" .. i] = nil
+            end
+        end
+    end
+    function tip:GetName() return self.name end
+    function tip:IsForbidden() return self.forbidden end
+    function tip:NumLines() return #self.lines end
+    function tip:GetItem() return self.itemName, self.itemLink, self.itemID end
+    function tip:GetOwner() return self.owner end
+    function tip:AddDoubleLine(left, right)
+        self.lines[#self.lines + 1] = {left = left, right = right}
+        syncFontStrings()
+    end
+    function tip:AddLine(text)
+        self.lines[#self.lines + 1] = {left = text, right = nil}
+        syncFontStrings()
+    end
+    function tip:HookScript(script, fn)
+        self.hooks[script] = self.hooks[script] or {}
+        table.insert(self.hooks[script], fn)
+    end
+    function tip:Fire(script)
+        for _, fn in ipairs(self.hooks[script] or {}) do
+            fn(self)
+        end
+    end
+    function tip:ClearLines(fireCleared)
+        self.lines = {}
+        syncFontStrings()
+        if fireCleared ~= false then self:Fire("OnTooltipCleared") end
+    end
+    function tip:SetItem(itemName, itemLink, itemID)
+        self:ClearLines(true)
+        self.itemName, self.itemLink, self.itemID = itemName, itemLink, itemID
+        self:AddLine(itemName or "物品")
+    end
+    function tip:PlainLines()
+        local out = {}
+        for _, line in ipairs(self.lines) do
+            if line.right then
+                out[#out + 1] = stripColors(line.left) .. " " .. stripColors(line.right)
+            else
+                out[#out + 1] = stripColors(line.left)
+            end
+        end
+        return out
+    end
+    return tip
+end
+
+test("FormatCopper formats gold, silver, copper with colors and handles edge/secret values", function()
+    local c = client()
+    local fmt = c.addon.FormatCopper
+    equal(fmt(0), "|cffeda55f0铜|r")
+    equal(fmt(56), "|cffeda55f56铜|r")
+    equal(fmt(3400), "|cffc7c7cf34银|r")
+    equal(fmt(3456), "|cffc7c7cf34银|r|cffeda55f56铜|r")
+    equal(fmt(120000), "|cffffd70012金|r")
+    equal(fmt(123400), "|cffffd70012金|r|cffc7c7cf34银|r")
+    equal(fmt(120056), "|cffffd70012金|r|cffc7c7cf0银|r|cffeda55f56铜|r")
+    equal(fmt(123456), "|cffffd70012金|r|cffc7c7cf34银|r|cffeda55f56铜|r")
+    equal(stripColors(fmt(123456)), "12金34银56铜")
+    equal(stripColors(fmt(10.6)), "11铜")
+    equal(stripColors(fmt(5000000001)), "500000金0银1铜")
+    equal(fmt(nil), nil)
+    equal(fmt("123"), nil)
+    equal(fmt(0 / 0), nil)
+    equal(fmt(math.huge), nil)
+
+    local secret = {}
+    c.env.issecretvalue = function(v) return v == secret end
+    equal(fmt(secret), nil)
+end)
+
+test("bundled PriceData.lua loads cleanly with valid Lua 5.1 tuples", function()
+    local c = client()
+    assert(type(c.addon.PriceHistoryMeta) == "table")
+    assert(type(c.addon.PriceHistory) == "table")
+    local count = 0
+    for itemID, tuple in pairs(c.addon.PriceHistory) do
+        assert(type(itemID) == "number" and itemID > 0)
+        assert(type(tuple) == "table" and tuple[1] > 0 and tuple[2] > 0 and tuple[3] >= 0 and tuple[4] >= 1)
+        count = count + 1
+    end
+    equal(count, c.addon.PriceHistoryMeta.items)
+end)
+
+test("TooltipDataProcessor renders live scan, history, link priority, and stack totals", function()
+    local postCalls = {}
+    local c = client(nil, false, function(env)
+        env.Enum.TooltipDataType = {Item = 0}
+        env.TooltipDataProcessor = {
+            AddTooltipPostCall = function(kind, fn)
+                equal(kind, 0)
+                postCalls[#postCalls + 1] = fn
+            end,
+        }
+    end)
+    equal(#postCalls, 1)
+    equal(#c.frames, 1) -- Tooltip module must not create extra frames
+
+    -- Seed a live scan with exact variant, level-tagged commodity, and numeric unlinked item
+    local herb = {
+        id = 13464, name = "黄金参",
+        link = "|cffffffff|Hitem:13464::::::::49:1489:::::::::|h[黄金参]|h|r",
+        qty = 20, minBid = 0, bid = 0, buyout = 240000,
+    }
+    local tigerSword = {
+        id = 100, name = "猛虎之剑",
+        link = "|Hitem:100::::::-4|h[猛虎之剑]|h",
+        qty = 1, minBid = 0, bid = 0, buyout = 50000,
+    }
+    local unlinked = {id = 7777, name = nil, link = nil, qty = 5, minBid = 0, bid = 0, buyout = 15000}
+    c:scan({herb, tigerSword, unlinked})
+    c:advance(2); c:frame(); c:advance(5); c:frame()
+
+    -- Provide controlled PriceHistory for 13464 and history-only 8888
+    c.addon.PriceHistoryMeta = {version = 1, days = 7, items = 2}
+    c.addon.PriceHistory = {
+        [13464] = {11000, 13500, 420, 3},
+        [8888] = {25000, 30000, 12, 4},
+    }
+
+    local tip = makeTooltip(c.env, "GameTooltip")
+
+    -- 1. Hovering 黄金参 at level 60 matches normalized live scan (49 -> 60) + history + stack x20
+    tip:SetItem("黄金参", "|cffffffff|Hitem:13464::::::::60:1489:::::::::|h[黄金参]|h|r", 13464)
+    postCalls[1](tip, {id = 13464, hyperlink = tip.itemLink, stackCount = 20})
+    local lines = tip:PlainLines()
+    equal(#lines, 4)
+    equal(lines[2], "拍卖行最新一口: 1金20银 (挂单 1 / 件数 20)")
+    equal(lines[3], "近7天参考价: 最新 1金10银 / 中位 1金35银")
+    equal(lines[4], "整组 x20: 24金")
+
+    -- 2. Exact variant match beats base itemID when hovering 猛虎之剑
+    tip:SetItem("猛虎之剑", "|Hitem:100::::::-4|h[猛虎之剑]|h", 100)
+    postCalls[1](tip, {id = 100, hyperlink = tip.itemLink})
+    lines = tip:PlainLines()
+    equal(#lines, 2)
+    equal(lines[2], "拍卖行最新一口: 5金 (挂单 1 / 件数 1)")
+
+    -- 3. Numeric itemID fallback matches unlinked scan entry
+    tip:SetItem("未知材料", "|Hitem:7777|h[未知材料]|h", 7777)
+    postCalls[1](tip, {id = 7777, hyperlink = tip.itemLink})
+    lines = tip:PlainLines()
+    equal(#lines, 2)
+    equal(lines[2], "拍卖行最新一口: 30银 (挂单 1 / 件数 5)")
+
+    -- 4. History-only item with container stack count via C_Container.GetContainerItemInfo
+    c.env.C_Container = {
+        GetContainerItemInfo = function(bag, slot)
+            if bag == 0 and slot == 3 then
+                return {itemID = 8888, stackCount = 4}
+            end
+        end,
+    }
+    tip:SetItem("历史草药", "|Hitem:8888|h[历史草药]|h", 8888)
+    tip.owner = {
+        GetBagID = function() return 0 end,
+        GetID = function() return 3 end,
+    }
+    postCalls[1](tip, {id = 8888, hyperlink = tip.itemLink})
+    lines = tip:PlainLines()
+    equal(#lines, 3)
+    equal(lines[2], "近7天参考价: 最新 2金50银 / 中位 3金")
+    equal(lines[3], "整组 x4: 10金")
+
+    -- Mismatched bag itemID must NOT attach wrong stack count
+    tip:SetItem("猛虎之剑", "|Hitem:100::::::-4|h[猛虎之剑]|h", 100)
+    postCalls[1](tip, {id = 100, hyperlink = tip.itemLink})
+    equal(#tip.lines, 2)
+
+    -- 5. New scan invalidates live price cache immediately
+    c:advance(900)
+    local cheaperHerb = {
+        id = 13464, name = "黄金参",
+        link = "|cffffffff|Hitem:13464::::::::49:1489:::::::::|h[黄金参]|h|r",
+        qty = 10, minBid = 0, bid = 0, buyout = 90000,
+    }
+    c:scan({cheaperHerb})
+    tip.owner = nil
+    tip:SetItem("黄金参", "|cffffffff|Hitem:13464::::::::60:1489:::::::::|h[黄金参]|h|r", 13464)
+    postCalls[1](tip, {id = 13464, hyperlink = tip.itemLink})
+    lines = tip:PlainLines()
+    equal(lines[2], "拍卖行最新一口: 90银 (挂单 1 / 件数 10)")
+end)
+
+test("classic OnTooltipSetItem fallback hooks GameTooltip and ItemRefTooltip", function()
+    local gameTip, refTip
+    local c = client(nil, false, function(env)
+        gameTip = makeTooltip(env, "GameTooltip")
+        refTip = makeTooltip(env, "ItemRefTooltip")
+        env.GameTooltip = gameTip
+        env.ItemRefTooltip = refTip
+    end)
+
+    c.addon.PriceHistoryMeta = {version = 1, days = 7, items = 1}
+    c.addon.PriceHistory = {[2589] = {500, 650, 200, 5}}
+
+    -- GameTooltip with Count FontString on owner button
+    gameTip:SetItem("亚麻布", "|cffffffff|Hitem:2589|h[亚麻布]|h|r", 2589)
+    gameTip.owner = {Count = {GetText = function() return "10" end}}
+    gameTip:Fire("OnTooltipSetItem")
+    local lines = gameTip:PlainLines()
+    equal(#lines, 3)
+    equal(lines[2], "近7天参考价: 最新 5银 / 中位 6银50铜")
+    equal(lines[3], "整组 x10: 50银")
+
+    -- ItemRefTooltip (chat hyperlink) without owner
+    refTip:SetItem("亚麻布", "|cffffffff|Hitem:2589|h[亚麻布]|h|r", 2589)
+    refTip:Fire("OnTooltipSetItem")
+    local refLines = refTip:PlainLines()
+    equal(#refLines, 2)
+    equal(refLines[2], "近7天参考价: 最新 5银 / 中位 6银50铜")
+end)
+
+test("duplicate-line guard prevents double injection and resets cleanly on clear/hide", function()
+    local gameTip
+    local c = client(nil, false, function(env)
+        gameTip = makeTooltip(env, "GameTooltip")
+        env.GameTooltip = gameTip
+    end)
+    c.addon.PriceHistoryMeta = {version = 1, days = 7, items = 1}
+    c.addon.PriceHistory = {[2589] = {500, 650, 200, 5}}
+
+    -- Firing OnTooltipSetItem twice without clearing adds only once
+    gameTip:SetItem("亚麻布", "|cffffffff|Hitem:2589|h[亚麻布]|h|r", 2589)
+    gameTip:Fire("OnTooltipSetItem")
+    gameTip:Fire("OnTooltipSetItem")
+    equal(#gameTip.lines, 2)
+
+    -- Clearing lines via OnTooltipCleared allows re-rendering on next hover
+    gameTip:ClearLines(true)
+    gameTip:AddLine("亚麻布")
+    gameTip:Fire("OnTooltipSetItem")
+    equal(#gameTip.lines, 2)
+
+    -- OnHide also resets mark
+    gameTip:ClearLines(false)
+    gameTip:Fire("OnHide")
+    gameTip:AddLine("亚麻布")
+    gameTip:Fire("OnTooltipSetItem")
+    equal(#gameTip.lines, 2)
+
+    -- Anonymous tooltip (no GetName) still blocks duplicates on same refresh and recovers when cleared
+    local anonTip = makeTooltip(c.env, nil)
+    anonTip:SetItem("亚麻布", "|cffffffff|Hitem:2589|h[亚麻布]|h|r", 2589)
+    equal(c.addon.OnTooltipSetItem(anonTip), true)
+    equal(c.addon.OnTooltipSetItem(anonTip), false)
+    equal(#anonTip.lines, 2)
+    anonTip:ClearLines(false) -- Drop NumLines without firing OnTooltipCleared
+    anonTip:AddLine("亚麻布")
+    equal(c.addon.OnTooltipSetItem(anonTip), true)
+    equal(#anonTip.lines, 2)
+end)
+
+test("tooltip rendering guards every potentially secret API value without errors", function()
+    local postCall
+    local secret = setmetatable({}, {
+        __index = function() error("indexed secret value") end,
+        __eq = function() error("compared secret value") end,
+        __lt = function() error("ordered secret value") end,
+        __add = function() error("arithmetic on secret value") end,
+        __concat = function() error("concatenated secret value") end,
+    })
+    local c = client(nil, false, function(env)
+        env.issecretvalue = function(v) return rawequal(v, secret) end
+        env.Enum.TooltipDataType = {Item = 0}
+        env.TooltipDataProcessor = {
+            AddTooltipPostCall = function(_, fn) postCall = fn end,
+        }
+    end)
+
+    c.addon.PriceHistoryMeta = {version = 1, days = 7, items = 1}
+    c.addon.PriceHistory = {[2589] = {500, 650, 200, 5}}
+
+    -- 1. Secret tooltip / secret data
+    postCall(secret, {id = 2589})
+    local tip = makeTooltip(c.env, "GameTooltip")
+    tip:SetItem("亚麻布", secret, secret)
+    postCall(tip, secret)
+    equal(#tip.lines, 1)
+
+    -- 2. Secret id and hyperlink in data, secret GetItem returns
+    postCall(tip, {id = secret, hyperlink = secret, stackCount = secret})
+    equal(#tip.lines, 1)
+
+    -- 3. Valid item with secret stackCount / owner / container info still renders unit price safely
+    c.env.C_Container = {
+        GetContainerItemInfo = function() return secret end,
+    }
+    tip:SetItem("亚麻布", "|cffffffff|Hitem:2589|h[亚麻布]|h|r", 2589)
+    tip.owner = {
+        count = secret,
+        Count = {GetText = function() return secret end},
+        GetBagID = function() return secret end,
+        GetID = function() return secret end,
+    }
+    postCall(tip, {id = 2589, hyperlink = tip.itemLink, stackCount = secret})
+    equal(#tip.lines, 2)
+
+    -- 4. Secret IsForbidden skips tooltip safely
+    tip:SetItem("亚麻布", "|cffffffff|Hitem:2589|h[亚麻布]|h|r", 2589)
+    tip.forbidden = secret
+    postCall(tip, {id = 2589, hyperlink = tip.itemLink})
+    equal(#tip.lines, 1)
+    tip.forbidden = false
+
+    -- 5. Secret DB fields do not crash live lookup
+    c.db.latestKey = secret
+    tip:SetItem("亚麻布", "|cffffffff|Hitem:2589|h[亚麻布]|h|r", 2589)
+    tip.owner = nil
+    postCall(tip, {id = 2589, hyperlink = tip.itemLink})
+    equal(#tip.lines, 2)
+end)
+
+test("/ahscan tooltip off|on persists setting, toggles cleanly, and updates help", function()
+    local gameTip
+    local c = client(nil, false, function(env)
+        gameTip = makeTooltip(env, "GameTooltip")
+        env.GameTooltip = gameTip
+    end)
+    c.addon.PriceHistoryMeta = {version = 1, days = 7, items = 1}
+    c.addon.PriceHistory = {[2589] = {500, 650, 200, 5}}
+
+    -- Default is enabled without mutating fresh DB
+    equal(c.addon.IsTooltipEnabled(), true)
+    equal(c.db.tooltipEnabled, nil)
+
+    -- Turn off via slash command
+    c:cmd("tooltip off")
+    equal(c.db.tooltipEnabled, false)
+    equal(c.addon.IsTooltipEnabled(), false)
+    gameTip:SetItem("亚麻布", "|cffffffff|Hitem:2589|h[亚麻布]|h|r", 2589)
+    gameTip:Fire("OnTooltipSetItem")
+    equal(#gameTip.lines, 1) -- No price lines when disabled
+
+    -- Reload with persisted tooltipEnabled = false stays disabled
+    local reloadedTip
+    local reloaded = client(c.db, false, function(env)
+        reloadedTip = makeTooltip(env, "GameTooltip")
+        env.GameTooltip = reloadedTip
+    end)
+    reloaded.addon.PriceHistoryMeta = {version = 1, days = 7, items = 1}
+    reloaded.addon.PriceHistory = {[2589] = {500, 650, 200, 5}}
+    equal(reloaded.addon.IsTooltipEnabled(), false)
+    reloadedTip:SetItem("亚麻布", "|cffffffff|Hitem:2589|h[亚麻布]|h|r", 2589)
+    reloadedTip:Fire("OnTooltipSetItem")
+    equal(#reloadedTip.lines, 1)
+
+    -- Turn back on via slash command
+    reloaded:cmd("tooltip on")
+    equal(reloaded.db.tooltipEnabled, true)
+    equal(reloaded.addon.IsTooltipEnabled(), true)
+    reloadedTip:SetItem("亚麻布", "|cffffffff|Hitem:2589|h[亚麻布]|h|r", 2589)
+    reloadedTip:Fire("OnTooltipSetItem")
+    equal(#reloadedTip.lines, 2)
+
+    -- Bare /ahscan tooltip toggles off then on
+    reloaded:cmd("tooltip")
+    equal(reloaded.db.tooltipEnabled, false)
+    reloaded:cmd("tooltip")
+    equal(reloaded.db.tooltipEnabled, true)
+
+    -- Help message mentions tooltip command
+    reloaded:cmd("help")
+    assert(reloaded.messages[#reloaded.messages]:find("/ahscan tooltip [on|off]", 1, true))
+
+    -- Unsupported DB version cannot be mutated by /ahscan tooltip off
+    local bad = {version = 9, snapshots = {}}
+    local guarded = client(bad)
+    guarded:cmd("tooltip off")
+    equal(bad.tooltipEnabled, nil)
+end)
+
+test("readStackCount prevents false positives on bag bar, action bars, arbitrary frames, and stack=1 bag slots", function()
+    local gameTip
+    local c = client(nil, false, function(env)
+        gameTip = makeTooltip(env, "GameTooltip")
+        env.GameTooltip = gameTip
+        env.C_Container = {
+            GetContainerItemInfo = function(bag, slot)
+                if bag == 0 and slot == 3 then
+                    return {itemID = 2589, stackCount = 20}
+                elseif bag == 0 and slot == 4 then
+                    return {itemID = 2589, stackCount = 1}
+                elseif bag == -1 and slot == 2 then
+                    return {itemID = 2589, stackCount = 8}
+                end
+            end,
+        }
+    end)
+    c.addon.PriceHistoryMeta = {version = 1, days = 7, items = 1}
+    c.addon.PriceHistory = {[2589] = {500, 650, 200, 5}}
+
+    -- 1. Authoritative container slot with stackCount == 1 NEVER falls through to owner.count / owner.Count
+    gameTip:SetItem("亚麻布", "|cffffffff|Hitem:2589|h[亚麻布]|h|r", 2589)
+    gameTip.owner = {
+        GetBagID = function() return 0 end,
+        GetID = function() return 4 end,
+        count = 15,
+        Count = {GetText = function() return "15" end},
+    }
+    gameTip:Fire("OnTooltipSetItem")
+    equal(#gameTip.lines, 2) -- No bogus "整组 x15"
+
+    -- 2. Authoritative classic ContainerFrame1Item4 with stackCount == 1 also stops immediately
+    gameTip:SetItem("亚麻布", "|cffffffff|Hitem:2589|h[亚麻布]|h|r", 2589)
+    gameTip.owner = {
+        GetName = function() return "ContainerFrame1Item4" end,
+        GetID = function() return 4 end,
+        GetParent = function()
+            return {GetName = function() return "ContainerFrame1" end, GetID = function() return 0 end}
+        end,
+        count = 12,
+        Count = {GetText = function() return "12" end},
+    }
+    gameTip:Fire("OnTooltipSetItem")
+    equal(#gameTip.lines, 2)
+
+    -- 3. Verified classic ContainerFrame1Item3, BankFrameItem2, and ContainerFrameCombinedBags child work
+    gameTip:SetItem("亚麻布", "|cffffffff|Hitem:2589|h[亚麻布]|h|r", 2589)
+    gameTip.owner = {
+        GetName = function() return "ContainerFrame1Item3" end,
+        GetID = function() return 3 end,
+        GetParent = function() return {GetID = function() return 0 end} end,
+    }
+    gameTip:Fire("OnTooltipSetItem")
+    equal(gameTip:PlainLines()[3], "整组 x20: 1金")
+
+    gameTip:SetItem("亚麻布", "|cffffffff|Hitem:2589|h[亚麻布]|h|r", 2589)
+    gameTip.owner = {
+        GetName = function() return "BankFrameItem2" end,
+        GetID = function() return 2 end,
+        GetParent = function() return {GetID = function() return -1 end} end,
+    }
+    gameTip:Fire("OnTooltipSetItem")
+    equal(gameTip:PlainLines()[3], "整组 x8: 40银")
+
+    gameTip:SetItem("亚麻布", "|cffffffff|Hitem:2589|h[亚麻布]|h|r", 2589)
+    gameTip.owner = {
+        GetID = function() return 3 end,
+        GetParent = function()
+            return {
+                GetName = function() return "ContainerFrameCombinedBags" end,
+                GetID = function() return 0 end,
+            }
+        end,
+    }
+    gameTip:Fire("OnTooltipSetItem")
+    equal(gameTip:PlainLines()[3], "整组 x20: 1金")
+
+    -- 4. Arbitrary frame whose parent defaults to GetID() == 0 and owner:GetID() == 3 MUST NOT read bag 0 slot 3!
+    gameTip:SetItem("亚麻布", "|cffffffff|Hitem:2589|h[亚麻布]|h|r", 2589)
+    gameTip.owner = {
+        GetName = function() return "CharacterHeadSlot" end,
+        GetID = function() return 3 end,
+        GetParent = function()
+            return {GetName = function() return "PaperDollItemsFrame" end, GetID = function() return 0 end}
+        end,
+    }
+    gameTip:Fire("OnTooltipSetItem")
+    equal(#gameTip.lines, 2)
+
+    -- 5. Bag bar slots and action bar buttons are excluded from owner.Count / owner.count scraping
+    local excludedNames = {
+        "CharacterBag0Slot",
+        "CharacterBag3Slot",
+        "MainMenuBarBackpackButton",
+        "KeyRingButton",
+        "ActionButton1",
+        "MultiBarBottomLeftButton5",
+        "MultiBarRightButton12",
+        "PetActionButton2",
+    }
+    for _, frameName in ipairs(excludedNames) do
+        gameTip:SetItem("亚麻布", "|cffffffff|Hitem:2589|h[亚麻布]|h|r", 2589)
+        gameTip.owner = {
+            GetName = function() return frameName end,
+            GetBagID = function() return 0 end,
+            GetID = function() return 3 end,
+            count = 16,
+            Count = {GetText = function() return "16" end},
+        }
+        gameTip:Fire("OnTooltipSetItem")
+        equal(#gameTip.lines, 2)
+    end
+
+    -- Legitimate merchant/mail slot button still reads Count
+    gameTip:SetItem("亚麻布", "|cffffffff|Hitem:2589|h[亚麻布]|h|r", 2589)
+    gameTip.owner = {
+        GetName = function() return "MerchantItem1ItemButton" end,
+        Count = {GetText = function() return "5" end},
+    }
+    gameTip:Fire("OnTooltipSetItem")
+    equal(gameTip:PlainLines()[3], "整组 x5: 25银")
+end)
+
+test("LookupLivePrice merges normalized variants, combines plain linked+unlinked, and respects bid-only suffixes", function()
+    local c = client()
+    local snap = {
+        region = 5,
+        realm = "测试服",
+        playerFaction = "Horde",
+        mapID = 1454,
+        zone = "奥格瑞玛",
+        scannedAt = 1800000100,
+        listings = 9,
+        quantity = 56,
+        items = {
+            -- Two raw keys normalizing to the same variant (different uniqueID/scanner level)
+            ["item:14320::::::::49:1489::1:1:12756:1:28:5241:::::"] = {
+                itemID = 14320, name = "奥法惩戒之光辉护腕",
+                listings = 1, quantity = 1, minUnitBuyoutCopper = 60000,
+            },
+            ["item:14320:::::::777:60:264::1:1:12756:1:28:5241:::::"] = {
+                itemID = 14320, name = "奥法惩戒之光辉护腕",
+                listings = 2, quantity = 2, minUnitBuyoutCopper = 50000,
+            },
+            -- Plain commodity split across linked and numeric unlinked entries
+            ["item:13464::::::::49:1489:::::::::"] = {
+                itemID = 13464, name = "黄金参",
+                listings = 3, quantity = 41, minUnitBuyoutCopper = 1500,
+            },
+            [13464] = {
+                itemID = 13464,
+                listings = 1, quantity = 10, minUnitBuyoutCopper = 1000,
+            },
+            -- Suffixed gear: 野熊之剑 is bid-only (minUnitBuyoutCopper = nil), 猛虎之剑 has buyout
+            ["item:100::::::-9"] = {
+                itemID = 100, name = "野熊之剑",
+                listings = 1, quantity = 1, minUnitBuyoutCopper = nil,
+            },
+            ["item:100::::::-4"] = {
+                itemID = 100, name = "猛虎之剑",
+                listings = 1, quantity = 1, minUnitBuyoutCopper = 50000,
+            },
+        },
+    }
+    c.db.snapshots["5/测试服/Horde/1454"] = snap
+    c.db.latestKey = "5/测试服/Horde/1454"
+
+    -- 1. Hovering the exact raw key of the 60k listing still returns merged 50k (3 listings / 3 qty), no raw short-circuit!
+    local bracer = c.addon.LookupLivePrice(14320, "|Hitem:14320::::::::49:1489::1:1:12756:1:28:5241:::::|h[奥法惩戒之光辉护腕]|h")
+    assert(bracer)
+    equal(bracer.minUnitBuyoutCopper, 50000)
+    equal(bracer.listings, 3)
+    equal(bracer.quantity, 3)
+
+    -- 2. Plain commodity merges linked (1500, 3/41) + numeric unlinked (1000, 1/10) -> min 1000, 4/51
+    local herb = c.addon.LookupLivePrice(13464, "|cffffffff|Hitem:13464::::::::60:264:::::::::|h[黄金参]|h|r")
+    assert(herb)
+    equal(herb.minUnitBuyoutCopper, 1000)
+    equal(herb.listings, 4)
+    equal(herb.quantity, 51)
+
+    -- 3. Bid-only suffixed variant MUST NOT silently substitute another suffix's buyout!
+    local bear = c.addon.LookupLivePrice(100, "|Hitem:100::::::-9|h[野熊之剑]|h")
+    equal(bear, nil)
+
+    -- 4. Buyout suffixed variant still resolves cleanly
+    local tiger = c.addon.LookupLivePrice(100, "|Hitem:100::::::-4|h[猛虎之剑]|h")
+    assert(tiger)
+    equal(tiger.minUnitBuyoutCopper, 50000)
+    equal(tiger.listings, 1)
+end)
+
+test("lazy per-itemID indexing handles 42,000 keys rapidly without upfront string normalization", function()
+    local c = client()
+    local items = {}
+    for i = 1, 42000 do
+        local itemID = 1000 + (i % 7000)
+        local key = ("item:%d:::::::%d:49:1489::1:1:%d:::::"):format(itemID, i, 100 + (i % 5))
+        items[key] = {
+            itemID = itemID,
+            listings = 1,
+            quantity = 2,
+            minUnitBuyoutCopper = 10000 + (i % 500),
+        }
+    end
+    c.db.snapshots["5/测试服/Horde/1454"] = {
+        region = 5, realm = "测试服", playerFaction = "Horde", mapID = 1454, zone = "奥格瑞玛",
+        scannedAt = 1800000200, listings = 42000, quantity = 84000, items = items,
+    }
+    c.db.latestKey = "5/测试服/Horde/1454"
+
+    local t0 = os.clock()
+    local res1 = c.addon.LookupLivePrice(1001, "|Hitem:1001::::::::60:264::1:1:101:::::|h[物品]|h")
+    local firstElapsed = os.clock() - t0
+    assert(res1 and res1.minUnitBuyoutCopper >= 10000)
+    assert(firstElapsed < 0.35, ("first lookup on 42k keys took too long: %.3fs"):format(firstElapsed))
+
+    local t1 = os.clock()
+    local res2 = c.addon.LookupLivePrice(1001, "|Hitem:1001::::::::60:264::1:1:101:::::|h[物品]|h")
+    local cachedElapsed = os.clock() - t1
+    equal(res2.minUnitBuyoutCopper, res1.minUnitBuyoutCopper)
+    equal(res2.listings, res1.listings)
+    assert(cachedElapsed < 0.05, ("cached lookup took too long: %.3fs"):format(cachedElapsed))
+end)
+
+test("TooltipDataProcessor allowlists known tooltips and pre-installs clear hooks at load time", function()
+    local postCall
+    local hookCounts = {}
+    local tips = {}
+    local knownNames = {
+        "GameTooltip", "ItemRefTooltip", "ShoppingTooltip1",
+        "ShoppingTooltip2", "ItemRefShoppingTooltip1", "ItemRefShoppingTooltip2",
+    }
+    local c = client(nil, false, function(env)
+        env.Enum.TooltipDataType = {Item = 0}
+        env.TooltipDataProcessor = {
+            AddTooltipPostCall = function(_, fn) postCall = fn end,
+        }
+        for _, tipName in ipairs(knownNames) do
+            local tip = makeTooltip(env, tipName)
+            local origHook = tip.HookScript
+            hookCounts[tipName] = 0
+            function tip:HookScript(script, fn)
+                hookCounts[tipName] = hookCounts[tipName] + 1
+                return origHook(self, script, fn)
+            end
+            env[tipName] = tip
+            tips[tipName] = tip
+        end
+    end)
+
+    c.addon.PriceHistoryMeta = {version = 1, days = 7, items = 1}
+    c.addon.PriceHistory = {[2589] = {500, 650, 200, 5}}
+
+    -- Every known tooltip must have OnTooltipCleared + OnHide pre-installed at load time
+    for _, tipName in ipairs(knownNames) do
+        equal(hookCounts[tipName], 2)
+    end
+
+    -- All 6 known tooltips render prices, and ZERO HookScript calls occur lazily during post-calls
+    for _, tipName in ipairs(knownNames) do
+        local tip = tips[tipName]
+        tip:SetItem("亚麻布", "|cffffffff|Hitem:2589|h[亚麻布]|h|r", 2589)
+        postCall(tip, {id = 2589, hyperlink = tip.itemLink})
+        equal(#tip.lines, 2)
+        equal(hookCounts[tipName], 2)
+    end
+
+    -- Foreign named scanning tooltip and anonymous scanning tooltip are NEVER mutated
+    local foreignTip = makeTooltip(c.env, "MyHiddenScanTooltip")
+    foreignTip:SetItem("亚麻布", "|cffffffff|Hitem:2589|h[亚麻布]|h|r", 2589)
+    postCall(foreignTip, {id = 2589, hyperlink = foreignTip.itemLink})
+    equal(#foreignTip.lines, 1)
+
+    local anonScanTip = makeTooltip(c.env, nil)
+    anonScanTip:SetItem("亚麻布", "|cffffffff|Hitem:2589|h[亚麻布]|h|r", 2589)
+    postCall(anonScanTip, {id = 2589, hyperlink = anonScanTip.itemLink})
+    equal(#anonScanTip.lines, 1)
+end)
+
+test("LookupLivePrice selects snapshot matching current player market and prefers capital AH outside neutral zones", function()
+    local c = client()
+    c.db.snapshots = {
+        ["5/测试服/Horde/1454"] = {
+            region = 5, realm = "测试服", playerFaction = "Horde", mapID = 1454, zone = "奥格瑞玛",
+            scannedAt = 1000, listings = 1, quantity = 1,
+            items = {["item:2589"] = {itemID = 2589, listings = 1, quantity = 1, minUnitBuyoutCopper = 1000}},
+        },
+        ["5/测试服/Horde/1458"] = {
+            region = 5, realm = "测试服", playerFaction = "Horde", mapID = 1458, zone = "幽暗城",
+            scannedAt = 1500, listings = 1, quantity = 1,
+            items = {["item:2589"] = {itemID = 2589, listings = 1, quantity = 1, minUnitBuyoutCopper = 1200}},
+        },
+        ["5/测试服/Horde/1434"] = {
+            region = 5, realm = "测试服", playerFaction = "Horde", mapID = 1434, zone = "藏宝海湾",
+            scannedAt = 2000, listings = 1, quantity = 1,
+            items = {["item:2589"] = {itemID = 2589, listings = 1, quantity = 1, minUnitBuyoutCopper = 9900}},
+        },
+        ["5/测试服/Alliance/1453"] = {
+            region = 5, realm = "测试服", playerFaction = "Alliance", mapID = 1453, zone = "暴风城",
+            scannedAt = 3000, listings = 1, quantity = 1,
+            items = {["item:2589"] = {itemID = 2589, listings = 1, quantity = 1, minUnitBuyoutCopper = 4400}},
+        },
+        ["mode/5/14/Horde/1458"] = {
+            region = 5, gameModeID = 14, playerFaction = "Horde", mapID = 1458, zone = "幽暗城",
+            scannedAt = 2500, listings = 1, quantity = 1,
+            items = {["item:2589"] = {itemID = 2589, listings = 1, quantity = 1, minUnitBuyoutCopper = 2200}},
+        },
+    }
+    -- latestKey points to Alliance even while player is Horde!
+    c.db.latestKey = "5/测试服/Alliance/1453"
+
+    -- 1. Horde player in Orgrimmar picks most recent Horde capital AH (Undercity 1200), NOT Booty Bay (9900) or Alliance (4400)
+    c.region, c.realm, c.faction, c.map, c.zone = 5, "测试服", "Horde", 1454, "奥格瑞玛"
+    equal(c.addon.LookupLivePrice(2589, "|Hitem:2589|h[亚麻布]|h").minUnitBuyoutCopper, 1200)
+
+    -- 2. Horde player in Booty Bay prefers neutral AH (9900)
+    c.map, c.zone = 1434, "藏宝海湾"
+    equal(c.addon.LookupLivePrice(2589, "|Hitem:2589|h[亚麻布]|h").minUnitBuyoutCopper, 9900)
+
+    -- 3. Alliance player in Stormwind gets Alliance snapshot (4400)
+    c.faction, c.map, c.zone = "Alliance", 1453, "暴风城"
+    equal(c.addon.LookupLivePrice(2589, "|Hitem:2589|h[亚麻布]|h").minUnitBuyoutCopper, 4400)
+
+    -- 4. Forever mode-based matching (empty realm + gameModeID = 14) picks mode 14 Horde (2200)
+    c.realm, c.mode, c.faction, c.map, c.zone = "", 14, "Horde", 1454, "奥格瑞玛"
+    equal(c.addon.LookupLivePrice(2589, "|Hitem:2589|h[亚麻布]|h").minUnitBuyoutCopper, 2200)
+
+    -- 5. Player on another realm/mode with NO matching snapshot does NOT leak another economy
+    c.mode = 15
+    equal(c.addon.LookupLivePrice(2589, "|Hitem:2589|h[亚麻布]|h"), nil)
+
+    -- 6. Only when player location metadata is unavailable does it fall back to db.latestKey (Alliance 4400)
+    c.region, c.realm, c.mode, c.faction = nil, "", nil, nil
+    equal(c.addon.LookupLivePrice(2589, "|Hitem:2589|h[亚麻布]|h").minUnitBuyoutCopper, 4400)
+end)
+
+test("extractTooltipItem resolves guid links, discards mismatched tipLink, handles refreshed named tooltips, and falls back if AddTooltipPostCall fails", function()
+    -- 1. GUID resolution + stale tipLink rejection + named tooltip refresh without OnTooltipCleared
+    local postCall, gameTip
+    local c = client(nil, false, function(env)
+        gameTip = makeTooltip(env, "GameTooltip")
+        env.GameTooltip = gameTip
+        env.Enum.TooltipDataType = {Item = 0}
+        env.TooltipDataProcessor = {
+            AddTooltipPostCall = function(_, fn) postCall = fn end,
+        }
+        env.C_Item = {
+            GetItemLinkByGUID = function(guid)
+                if guid == "Item-GUID-TIGER" then
+                    return "|Hitem:100::::::-4|h[猛虎之剑]|h"
+                end
+            end,
+        }
+    end)
+
+    c.addon.PriceHistory = {}
+    c.db.snapshots["5/测试服/Horde/1454"] = {
+        region = 5, realm = "测试服", playerFaction = "Horde", mapID = 1454, zone = "奥格瑞玛",
+        scannedAt = 1800000300, listings = 3, quantity = 3,
+        items = {
+            ["item:100::::::-4"] = {itemID = 100, listings = 1, quantity = 1, minUnitBuyoutCopper = 50000},
+            ["item:100::::::-9"] = {itemID = 100, listings = 1, quantity = 1, minUnitBuyoutCopper = 10000},
+            ["item:2589"] = {itemID = 2589, listings = 1, quantity = 1, minUnitBuyoutCopper = 500},
+        },
+    }
+    c.db.latestKey = "5/测试服/Horde/1454"
+
+    -- Resolve exact suffix via data.guid when data.hyperlink is nil
+    gameTip:SetItem("猛虎之剑", nil, nil)
+    postCall(gameTip, {id = 100, guid = "Item-GUID-TIGER"})
+    equal(gameTip:PlainLines()[2], "拍卖行最新一口: 5金 (挂单 1 / 件数 1)")
+
+    -- Discard stale tipLink when its itemID (100) mismatches data.id (2589)
+    gameTip:SetItem("猛虎之剑", "|Hitem:100::::::-4|h[猛虎之剑]|h", 100)
+    postCall(gameTip, {id = 2589})
+    equal(gameTip:PlainLines()[2], "拍卖行最新一口: 5银 (挂单 1 / 件数 1)")
+
+    -- Refreshed named tooltip with MORE lines and NO price lines (without OnTooltipCleared) is NOT blocked by markedTooltips
+    gameTip:ClearLines(false)
+    gameTip:AddLine("亚麻布")
+    gameTip:AddLine("物品等级 5")
+    gameTip:AddLine("材料")
+    postCall(gameTip, {id = 2589})
+    equal(#gameTip.lines, 4)
+    equal(gameTip:PlainLines()[4], "拍卖行最新一口: 5银 (挂单 1 / 件数 1)")
+
+    -- dataInstanceID blocks same-instance duplicates and permits new instances even on anonymous tooltips
+    local anonTip = makeTooltip(c.env, nil)
+    anonTip:SetItem("亚麻布", "|Hitem:2589|h[亚麻布]|h", 2589)
+    equal(c.addon.OnTooltipData(anonTip, {id = 2589, hyperlink = anonTip.itemLink, dataInstanceID = 101}), true)
+    equal(c.addon.OnTooltipData(anonTip, {id = 2589, hyperlink = anonTip.itemLink, dataInstanceID = 101}), false)
+    equal(#anonTip.lines, 2)
+    anonTip:ClearLines(false)
+    anonTip:AddLine("亚麻布")
+    anonTip:AddLine("额外行")
+    equal(c.addon.OnTooltipData(anonTip, {id = 2589, hyperlink = anonTip.itemLink, dataInstanceID = 102}), true)
+    equal(#anonTip.lines, 3)
+
+    -- 2. If AddTooltipPostCall throws an error, InstallTooltipHooks falls back to classic OnTooltipSetItem hooks
+    local fallbackTip
+    local cFallback = client(nil, false, function(env)
+        fallbackTip = makeTooltip(env, "GameTooltip")
+        env.GameTooltip = fallbackTip
+        env.Enum.TooltipDataType = {Item = 0}
+        env.TooltipDataProcessor = {
+            AddTooltipPostCall = function() error("processor unavailable") end,
+        }
+    end)
+    cFallback.addon.PriceHistoryMeta = {version = 1, days = 7, items = 1}
+    cFallback.addon.PriceHistory = {[2589] = {500, 650, 200, 5}}
+    fallbackTip:SetItem("亚麻布", "|Hitem:2589|h[亚麻布]|h", 2589)
+    fallbackTip:Fire("OnTooltipSetItem")
+    equal(#fallbackTip.lines, 2)
+    equal(fallbackTip:PlainLines()[2], "近7天参考价: 最新 5银 / 中位 6银50铜")
 end)
 
 print(("auction scanner: %d cases passed"):format(cases))

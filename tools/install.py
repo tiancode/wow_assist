@@ -13,7 +13,8 @@ import tempfile
 
 CLIENT = Path('/home/tianshuai/Games/battlenet/drive_c/Program Files (x86)/World of Warcraft/_forever_')
 ADDONS = ['NaiMaAssist', 'GTFO', 'DBM-Core', 'DBM-GUI', 'DBM-StatusBarTimers', 'DBM-VPVEM', 'DBM-Party-Vanilla', 'DBM-Party-Forever']
-LOCAL_ADDONS = {'NaiMaAssist', 'TotemAdvisorForever', 'WoWMCP', 'AuctionScanForever'}
+CUSTOM_ADDONS = ['NaiMaAssist', 'WoWMCP', 'AuctionScanForever', 'BigFootWorldJoin']
+LOCAL_ADDONS = set(CUSTOM_ADDONS)
 
 
 def supports_forever(source):
@@ -112,15 +113,26 @@ def _install_selected(base, client, selected):
     print('Backup:', backup)
 
 
-if __name__ == '__main__':
+def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     group = parser.add_mutually_exclusive_group()
-    group.add_argument('--custom-only', dest='selected', action='store_const', const=['NaiMaAssist'], help='Update only NaiMaAssist')
-    group.add_argument('--totems-only', dest='selected', action='store_const', const=['TotemAdvisorForever'],
-                       help='Install only the Simple Totems recommendation companion')
+    group.add_argument('--custom-only', dest='selected', action='store_const', const=['NaiMaAssist'],
+                       help='Update only NaiMaAssist')
     group.add_argument('--mcp-only', dest='selected', action='store_const', const=['WoWMCP'],
                        help='Install only the read-only WoW MCP state panel')
     group.add_argument('--auctions-only', dest='selected', action='store_const', const=['AuctionScanForever'],
                        help='Install only the auction house scanner')
-    args = parser.parse_args()
-    install(Path(__file__).resolve().parents[1], CLIENT, args.selected or ADDONS)
+    group.add_argument('--worldchat-only', dest='selected', action='store_const', const=['BigFootWorldJoin'],
+                       help='Install only the BigFoot world channel auto-join addon')
+    group.add_argument('--all-custom', dest='selected', action='store_const', const=list(CUSTOM_ADDONS),
+                       help='Install all four local custom addons with a single backup and SHA-256 verification pass')
+    return parser
+
+
+def parse_args(argv=None):
+    args = build_parser().parse_args(argv)
+    return list(args.selected or ADDONS)
+
+
+if __name__ == '__main__':
+    install(Path(__file__).resolve().parents[1], CLIENT, parse_args())

@@ -1,4 +1,6 @@
 ## Interface: 16001
 ## Title: 大脚世界频道（自动加入）
 ## Notes: 登录后加入大脚世界频道并在主聊天窗口显示。
+## Author: Local personal addon
+## Version: 1.0.1
 WorldChannel.lua
