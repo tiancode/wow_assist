@@ -6,7 +6,7 @@ local COPPER_COLOR = "|cffeda55f"
 local MUTED_COLOR = "|cff999999"
 
 local LIVE_PREFIX = "拍卖行最新一口:"
-local HISTORY_PATTERN = "^近%d+天参考价:"
+local HISTORY_PATTERN = "^近%d+天中位价:"
 
 local KNOWN_TOOLTIP_NAMES = {
     "GameTooltip",
@@ -840,11 +840,10 @@ function addon.DecorateTooltip(tooltip, itemID, itemLink, stackCount, dataInstan
     end
 
     if history then
-        local latestText = addon.FormatCopper(history.latestMin)
         local medianText = addon.FormatCopper(history.medianMin)
-        if latestText and medianText then
-            local left = ("近%d天参考价:"):format(history.days)
-            local right = ("最新 %s / 中位 %s"):format(latestText, medianText)
+        if medianText then
+            local left = ("近%d天中位价:"):format(history.days)
+            local right = medianText
             addPriceLine(tooltip, left, right, 0.78, 0.86, 1)
             added = true
         end

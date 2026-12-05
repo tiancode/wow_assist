@@ -13,7 +13,7 @@
 悬停查看背包、装备、聊天链接等物品提示时，插件会按以下优先级显示参考价格：
 
 1. **游戏内最近扫描**：按当前大区/区服或模式/阵营匹配 `AuctionScanForeverDB.snapshots` 中最近一份快照（非中立地区优先主城拍卖行，位置不可用时回退 `latestKey`），优先匹配归一化物品变体并合并普通物品未链挂单，显示 `拍卖行最新一口: <单价> (挂单 N / 件数 M)`。
-2. **本地历史导出数据**：读取 `PriceData.lua`（`addon.PriceHistory[itemID]`），显示 `近7天参考价: 最新 <latestMin> / 中位 <medianMin>`。
+2. **本地历史导出数据**：读取 `PriceData.lua`（`addon.PriceHistory[itemID]`），显示 `近7天中位价: <medianMin>`。
 3. **整组总价**：悬停堆叠数量大于 1 的物品时，额外显示 `整组 xN: <总价>`。
 
 本地配套工具（在项目根目录执行）：

@@ -922,7 +922,7 @@ test("TooltipDataProcessor renders live scan, history, link priority, and stack 
     local lines = tip:PlainLines()
     equal(#lines, 4)
     equal(lines[2], "拍卖行最新一口: 1金20银 (挂单 1 / 件数 20)")
-    equal(lines[3], "近7天参考价: 最新 1金10银 / 中位 1金35银")
+    equal(lines[3], "近7天中位价: 1金35银")
     equal(lines[4], "整组 x20: 24金")
 
     -- 2. Exact variant match beats base itemID when hovering 猛虎之剑
@@ -955,7 +955,7 @@ test("TooltipDataProcessor renders live scan, history, link priority, and stack 
     postCalls[1](tip, {id = 8888, hyperlink = tip.itemLink})
     lines = tip:PlainLines()
     equal(#lines, 3)
-    equal(lines[2], "近7天参考价: 最新 2金50银 / 中位 3金")
+    equal(lines[2], "近7天中位价: 3金")
     equal(lines[3], "整组 x4: 10金")
 
     -- Mismatched bag itemID must NOT attach wrong stack count
@@ -996,7 +996,7 @@ test("classic OnTooltipSetItem fallback hooks GameTooltip and ItemRefTooltip", f
     gameTip:Fire("OnTooltipSetItem")
     local lines = gameTip:PlainLines()
     equal(#lines, 3)
-    equal(lines[2], "近7天参考价: 最新 5银 / 中位 6银50铜")
+    equal(lines[2], "近7天中位价: 6银50铜")
     equal(lines[3], "整组 x10: 50银")
 
     -- ItemRefTooltip (chat hyperlink) without owner
@@ -1004,7 +1004,7 @@ test("classic OnTooltipSetItem fallback hooks GameTooltip and ItemRefTooltip", f
     refTip:Fire("OnTooltipSetItem")
     local refLines = refTip:PlainLines()
     equal(#refLines, 2)
-    equal(refLines[2], "近7天参考价: 最新 5银 / 中位 6银50铜")
+    equal(refLines[2], "近7天中位价: 6银50铜")
 end)
 
 test("duplicate-line guard prevents double injection and resets cleanly on clear/hide", function()
@@ -1580,7 +1580,7 @@ test("extractTooltipItem resolves guid links, discards mismatched tipLink, handl
     fallbackTip:SetItem("亚麻布", "|Hitem:2589|h[亚麻布]|h", 2589)
     fallbackTip:Fire("OnTooltipSetItem")
     equal(#fallbackTip.lines, 2)
-    equal(fallbackTip:PlainLines()[2], "近7天参考价: 最新 5银 / 中位 6银50铜")
+    equal(fallbackTip:PlainLines()[2], "近7天中位价: 6银50铜")
 end)
 
 print(("auction scanner: %d cases passed"):format(cases))

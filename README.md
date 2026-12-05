@@ -7,7 +7,7 @@
 | 项目 | 版本 | 用途 | 游戏内入口 |
 | --- | --- | --- | --- |
 | [奶妈小助手 · NaiMaAssist](NaiMaAssist/) | `1.5.0` | 萨满点击队友血条即可施放治疗；小队按职责排列、团本按小队分栏，支持脱战点击阵亡队友自动「先祖之魂」复活、Alt 低级法术控蓝、OT 仇恨与可驱散减益边框高亮及按键练习。 | `/naima help` 查看命令，`/naima rank` 调整低级法术控蓝，`/naima test` 在脱战时练习 |
-| [拍卖行扫描 · AuctionScanForever](AuctionScanForever/) | `1.1.0` | 手动扫描挂单，按物品链接保存数量、竞价和一口价；支持鼠标提示显示最新一口价与近 7 天最新/中位参考价，可为缺少原链接的历史记录补基础物品资料。 | 打开拍卖行后点击「扫描拍卖行」或输入 `/ahscan`，`/ahscan tooltip` 控制提示参考价显示。[命令与存档格式](AuctionScanForever/README.md) |
+| [拍卖行扫描 · AuctionScanForever](AuctionScanForever/) | `1.1.0` | 手动扫描挂单，按物品链接保存数量、竞价和一口价；支持鼠标提示显示最新一口价与近 7 天中位价，可为缺少原链接的历史记录补基础物品资料。 | 打开拍卖行后点击「扫描拍卖行」或输入 `/ahscan`，`/ahscan tooltip` 控制提示参考价显示。[命令与存档格式](AuctionScanForever/README.md) |
 | [大脚世界频道 · BigFootWorldJoin](BigFootWorldJoin/) | `1.0.1` | 登录或重载界面时自动加入「大脚世界频道」，若未在其他聊天窗口显示则添加到主聊天窗口；不干扰换图与 `alaChat` 等自定义频道标签，已纳入 `tools/install.py` 统一安装。 | 启用插件后自动运行，`/bfworld` 手动加入并附加到主聊天窗口，`/bfworld status` 查看当前加入与显示状态 |
 | [魔兽查询助手 · WoWMCP](WoWMCP/) | `2.4.0` | 在游戏窗口显示二维码，向配套的本地服务提供角色、队伍、任务、背包及大脚世界频道实时消息采集数据。 | `/wowmcp on` 开始共享，`/wowmcp off` 暂停 |
 
