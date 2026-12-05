@@ -1,5 +1,11 @@
+local addonName, NS = ...
+if type(NS) ~= "table" then
+    NS = {}
+end
+
 local CHANNEL_NAME = "大脚世界频道"
 local JOIN_DELAY = 3
+NS.CHANNEL_NAME = CHANNEL_NAME
 
 local frame = CreateFrame("Frame")
 local initialized = false
@@ -428,11 +434,25 @@ local function onTimer()
     ensureJoined(false)
 end
 
+NS.isSecret = isSecret
+NS.publicValue = publicValue
+NS.say = say
+NS.getChannelId = getChannelId
+NS.ensureJoined = ensureJoined
+
+frame:RegisterEvent("PLAYER_LOGIN")
 frame:RegisterEvent("PLAYER_ENTERING_WORLD")
 frame:RegisterEvent("CHAT_MSG_CHANNEL_NOTICE")
 frame:SetScript("OnEvent", function(_, event, ...)
     local eventName = publicValue(event)
-    if eventName == "PLAYER_ENTERING_WORLD" then
+    if eventName == "PLAYER_LOGIN" then
+        if type(NS.InitChatBar) == "function" then
+            pcall(NS.InitChatBar)
+        end
+    elseif eventName == "PLAYER_ENTERING_WORLD" then
+        if type(NS.InitChatBar) == "function" then
+            pcall(NS.InitChatBar)
+        end
         local isInitialLogin, isReloadingUi = ...
         if not shouldAutoJoinOnEnteringWorld(isInitialLogin, isReloadingUi) then
             return
@@ -464,6 +484,14 @@ if type(SlashCmdList) == "table" then
         end
         if command == "status" then
             printStatus()
+        elseif command == "bar" then
+            if type(NS.ToggleChatBar) == "function" then
+                NS.ToggleChatBar()
+            end
+        elseif command == "reset" then
+            if type(NS.ResetChatBar) == "function" then
+                NS.ResetChatBar()
+            end
         else
             ensureJoined(true)
         end

@@ -603,3 +603,215 @@ end
             assert(st.messages[2]:find("已加入并添加到主聊天窗口", 1, true))
             """
         )
+
+    def test_baozi_emote_assets_match_lua_table(self):
+        import re
+
+        addon_dir = WORLD_CHANNEL_LUA.parent
+        emote_dir = addon_dir / "Textures" / "Emote"
+        self.assertTrue((addon_dir / "Textures" / "roll_normal.blp").is_file())
+        self.assertTrue((addon_dir / "Textures" / "emote_normal.blp").is_file())
+        actual_names = {p.name for p in emote_dir.iterdir() if p.is_file()}
+        lua = (addon_dir / "Emotes.lua").read_text(encoding="utf-8")
+        referenced = re.findall(r'file\s*=\s*"([^"]+)"', lua)
+        self.assertEqual(len(referenced), 52)
+        for stem in referenced:
+            self.assertIn(f"{stem}.tga", actual_names)
+
+    def test_chat_bar_roll_and_baozi_emotes_runtime(self):
+        script = r"""
+local addonDir = arg[1]
+local SECRET = setmetatable({}, {
+    __tostring = function() error("secret touched") end,
+    __index = function() error("secret indexed") end,
+})
+local createdFrames = {}
+local filters = {}
+local openedChats = {}
+local rolls = {}
+local activated = 0
+local deactivated = 0
+local inserted = {}
+local shiftDown = false
+local instanceGroup = false
+
+local editBox = {
+    focused = false,
+    text = "",
+    attrs = {},
+    HasFocus = function(self) return self.focused end,
+    GetText = function(self) return self.text end,
+    SetText = function(self, t) self.text = t end,
+    GetAttribute = function(self, k) return self.attrs[k] end,
+    Insert = function(self, s)
+        self.text = self.text .. s
+        table.insert(inserted, s)
+    end,
+}
+
+local function makeWidget(kind, name, parent)
+    local w = {
+        kind = kind, name = name, parent = parent, shown = true,
+        scripts = {}, children = {}, points = {},
+    }
+    function w:SetSize(width, height) self.w, self.h = width, height end
+    function w:SetPoint(...) table.insert(self.points, { ... }) end
+    function w:ClearAllPoints() self.points = {} end
+    function w:SetFrameStrata(s) self.strata = s end
+    function w:SetClampedToScreen(v) self.clamped = v end
+    function w:SetMovable(v) self.movable = v end
+    function w:EnableMouse(v) self.mouse = v end
+    function w:RegisterForDrag(...) end
+    function w:RegisterForClicks(...) end
+    function w:RegisterEvent(e) self.events = self.events or {}; self.events[e] = true end
+    function w:SetScript(k, fn) self.scripts[k] = fn end
+    function w:Show() self.shown = true end
+    function w:Hide() self.shown = false end
+    function w:IsShown() return self.shown end
+    function w:CreateTexture()
+        return {
+            SetAllPoints = function() end,
+            SetPoint = function() end,
+            SetWidth = function() end,
+            SetHeight = function() end,
+            SetColorTexture = function() end,
+            SetTexture = function() end,
+        }
+    end
+    function w:CreateFontString()
+        local fs = {}
+        function fs:SetFont() end
+        function fs:SetPoint() end
+        function fs:SetText(t) self.text = t end
+        function fs:SetTextColor(...) self.color = { ... } end
+        return fs
+    end
+    if parent and parent.children then
+        table.insert(parent.children, w)
+    end
+    if name then createdFrames[name] = w end
+    return w
+end
+
+local env = setmetatable({
+    issecretvalue = function(v) return rawequal(v, SECRET) end,
+    UIParent = makeWidget("Frame", "UIParent"),
+    DEFAULT_CHAT_FRAME = makeWidget("ScrollingMessageFrame", "ChatFrame1"),
+    UISpecialFrames = {},
+    SlashCmdList = {},
+    LE_PARTY_CATEGORY_INSTANCE = 2,
+    IsShiftKeyDown = function() return shiftDown end,
+    IsInGroup = function(cat) return cat == 2 and instanceGroup end,
+    RandomRoll = function(a, b) table.insert(rolls, { a, b }) end,
+    SendChatMessage = function() error("SendChatMessage must never be hooked or called") end,
+    GetChannelName = function(name)
+        if name == "大脚世界频道" then return 4 end
+        if name == "综合" then return 1 end
+        if name == "交易" then return 2 end
+        return 0
+    end,
+    ChatFrameUtil = {
+        AddMessageEventFilter = function(ev, fn) filters[ev] = fn end,
+        GetActiveWindow = function() return editBox.focused and editBox or nil end,
+        ChooseBoxForSend = function() return editBox end,
+        ActivateChat = function(eb) activated = activated + 1; eb.focused = true end,
+        DeactivateChat = function(eb) deactivated = deactivated + 1; eb.focused = false end,
+        OpenChat = function(txt)
+            table.insert(openedChats, txt)
+            editBox.focused = true
+            editBox.text = txt
+            if txt:match("^/s ") then editBox.attrs.chatType = "SAY"
+            elseif txt:match("^/p ") then editBox.attrs.chatType = "PARTY"
+            elseif txt:match("^/ra ") then editBox.attrs.chatType = "RAID"
+            elseif txt:match("^/i ") then editBox.attrs.chatType = "INSTANCE_CHAT"
+            elseif txt:match("^/g ") then editBox.attrs.chatType = "GUILD"
+            elseif txt:match("^/(%d+) ") then
+                editBox.attrs.chatType = "CHANNEL"
+                editBox.attrs.channelTarget = tonumber(txt:match("^/(%d+) "))
+            end
+        end,
+        ParseText = function(eb)
+            table.insert(openedChats, eb.text)
+            if eb.text:match("^/p ") then eb.attrs.chatType = "PARTY"
+            elseif eb.text:match("^/ra ") then eb.attrs.chatType = "RAID"
+            elseif eb.text:match("^/i ") then eb.attrs.chatType = "INSTANCE_CHAT"
+            elseif eb.text:match("^/(%d+) ") then
+                eb.attrs.chatType = "CHANNEL"
+                eb.attrs.channelTarget = tonumber(eb.text:match("^/(%d+) "))
+            end
+        end,
+    },
+    CreateFrame = makeWidget,
+}, { __index = _G })
+env._G = env
+env.DEFAULT_CHAT_FRAME.AddMessage = function() end
+env.DEFAULT_CHAT_FRAME.GetID = function() return 1 end
+
+local ns = {}
+for _, file in ipairs({ "WorldChannel.lua", "Emotes.lua", "ChatBar.lua" }) do
+    local chunk, err = loadfile(addonDir .. "/" .. file)
+    assert(chunk, err)
+    setfenv(chunk, env)
+    chunk("BigFootWorldJoin", ns)
+end
+
+-- Verify incoming Baozi emote filter (zero blocking, zero SendChatMessage hook, secret-safe)
+assert(filters.CHAT_MSG_CHANNEL, "CHAT_MSG_CHANNEL filter missing")
+assert(filters.CHAT_MSG_SAY, "CHAT_MSG_SAY filter missing")
+local blocked, out1 = filters.CHAT_MSG_CHANNEL(nil, "CHAT_MSG_CHANNEL", "打本啦{大笑}{Biglaugh}{rt8}{骷髅}")
+assert(blocked == false)
+assert(out1:find("Textures\\Emote\\biglaugh:0|t", 1, true), "Chinese Baozi token failed: " .. tostring(out1))
+assert(out1:find("UI%-RaidTargetingIcon_8:0|t"), "Raid icon token failed: " .. tostring(out1))
+local blocked2, out2 = filters.CHAT_MSG_CHANNEL(nil, "CHAT_MSG_CHANNEL", "普通消息无表情")
+assert(blocked2 == false and out2 == "普通消息无表情")
+local blocked3, out3 = filters.CHAT_MSG_CHANNEL(nil, "CHAT_MSG_CHANNEL", SECRET)
+assert(blocked3 == false and rawequal(out3, SECRET), "secret message must pass through untouched")
+
+-- Initialize chat bar and test channel switching, Roll, and Baozi picker
+local bar = ns.InitChatBar()
+assert(bar and bar:IsShown(), "chat bar should be shown by default")
+bar.buttons.say.scripts.OnClick(bar.buttons.say, "LeftButton")
+assert(openedChats[#openedChats] == "/s ")
+-- Preserve typed text when switching channels mid-sentence
+editBox.text = "/s 来治疗"
+bar.buttons.party.scripts.OnClick(bar.buttons.party, "LeftButton")
+assert(openedChats[#openedChats] == "/p 来治疗", "mid-sentence text lost: " .. tostring(openedChats[#openedChats]))
+-- Clicking same active channel toggles editBox closed
+bar.buttons.party.scripts.OnClick(bar.buttons.party, "LeftButton")
+assert(deactivated == 1 and not editBox.focused)
+-- World channel and Raid/Instance auto-switching
+bar.buttons.world.scripts.OnClick(bar.buttons.world, "LeftButton")
+assert(openedChats[#openedChats] == "/4 ")
+editBox.focused = false
+instanceGroup = true
+bar.buttons.raid.scripts.OnClick(bar.buttons.raid, "LeftButton")
+assert(openedChats[#openedChats] == "/i ")
+
+-- Roll button
+bar.buttons.roll.scripts.OnClick(bar.buttons.roll, "LeftButton")
+assert(#rolls == 1 and rolls[1][1] == 1 and rolls[1][2] == 100)
+
+-- Emote picker inserts plain {星形} / {天使} tokens without hooking SendChatMessage
+bar.buttons.emote.scripts.OnClick(bar.buttons.emote, "LeftButton")
+local picker = createdFrames.BigFootWorldJoinEmotePicker
+assert(picker and picker:IsShown() and #picker.children == 60)
+shiftDown = true
+picker.children[1].scripts.OnClick(picker.children[1], "LeftButton")
+assert(inserted[1] == "{星形}" and picker:IsShown(), "Shift-click should keep picker open")
+shiftDown = false
+picker.children[9].scripts.OnClick(picker.children[9], "LeftButton")
+assert(inserted[2] == "{天使}" and not picker:IsShown(), "normal click should insert Baozi token and hide picker")
+
+-- Slash commands /bfworld bar and /bfworld reset
+env.SlashCmdList.BIGFOOTWORLDJOIN("bar")
+assert(not bar:IsShown() and env.BigFootWorldJoinDB.barHidden == true)
+env.SlashCmdList.BIGFOOTWORLDJOIN("reset")
+assert(bar:IsShown() and env.BigFootWorldJoinDB.barHidden == false and env.BigFootWorldJoinDB.barPos == nil)
+"""
+        result = subprocess.run(
+            ["lua5.1", "-", str(WORLD_CHANNEL_LUA.parent)],
+            input=script,
+            text=True,
+            capture_output=True,
+        )
+        self.assertEqual(result.returncode, 0, msg=f"Lua test failed:\nSTDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}")

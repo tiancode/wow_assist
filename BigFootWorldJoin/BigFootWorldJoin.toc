@@ -1,6 +1,9 @@
 ## Interface: 16001
-## Title: 大脚世界频道（自动加入）
-## Notes: 登录后加入大脚世界频道并在主聊天窗口显示。
+## Title: 大脚世界频道 & 聊天快捷条
+## Notes: 自动加入大脚世界频道，附带一键频道切换条、Roll 点与经典包子表情。
 ## Author: Local personal addon
-## Version: 1.0.1
+## Version: 1.1.0
+## SavedVariables: BigFootWorldJoinDB
 WorldChannel.lua
+Emotes.lua
+ChatBar.lua
