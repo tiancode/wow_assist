@@ -529,6 +529,7 @@ function A.CreateUnitCard(groupRoot, parent, unit, x, y, onShowSnippet)
     card:SetAttribute("alt-type1", "none")
     card:SetAttribute("alt-type2", "none")
     card:SetAttribute("shift-type2", "none")
+    card:SetAttribute("shift-type3", "none")
     A.CreateBackdrop(card)
 
     local background = card:CreateTexture(nil, "BORDER")

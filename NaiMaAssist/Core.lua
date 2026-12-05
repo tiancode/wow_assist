@@ -425,13 +425,13 @@ end
 local function PrintCommandHelp()
     Say("/naima help 列出命令，单人或小队脱战时还会切换说明面板。脱战后用 /naima test 打开或关闭按键练习。/nm 可代替 /naima。")
     Say("/naima lock 锁定位置，/naima unlock 显示拖动条。/naima scale 1.2 调整缩放，/naima reset 恢复默认位置和缩放。")
-    Say("/naima rank [wave|chain] [数字|max|reset] 设置 Alt+左/右键 省蓝降级治疗等级。")
+    Say("/naima rank [wave|chain] [数字|max|reset] 设置 Shift+右/中键 省蓝降级治疗等级。")
     Say("/naima setup 一键设置，/naima undo 恢复设置，/naima status 查看按键和插件状态。")
 end
 
 local DOWNRANK_LABELS = {
-    wave = "治疗波（Alt + 左键）",
-    chain = "治疗链（Alt + 右键）",
+    wave = "治疗波（Shift + 右键）",
+    chain = "治疗链（Shift + 中键）",
 }
 
 local function DownrankStatus(key)

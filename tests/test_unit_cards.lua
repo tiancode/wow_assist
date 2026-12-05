@@ -2231,13 +2231,13 @@ test("a parked raid button joining in combat expands and scales safely when drag
     for i = 1, 3 do onScreen(cards["raid" .. i]) end
 end)
 
-test("NaiMaAssist.toc reports version 1.5.0", function()
+test("NaiMaAssist.toc reports version 1.5.1", function()
     local version
     for line in io.lines(addonDirectory .. "/NaiMaAssist.toc") do
         local matched = line:match("^##%s*Version:%s*(.-)%s*$")
         if matched then version = matched end
     end
-    assert(version == "1.5.0", "expected version 1.5.0, got " .. tostring(version))
+    assert(version == "1.5.1", "expected version 1.5.1, got " .. tostring(version))
 end)
 
 test("left-click macro resurrects dead teammates out of combat only when Ancestral Spirit is learned", function()
@@ -2249,15 +2249,17 @@ test("left-click macro resurrects dead teammates out of combat only when Ancestr
     local card, addon = login({ spells = book })
     assert(card.attributes.macrotext1 == "/cast [@party1,help,nodead] 治疗波")
     assert(cards.raid1.attributes.macrotext1 == "/cast [@raid1,help,nodead] 治疗波")
-    assert(card.attributes["alt-macrotext1"] == "/cast [@party1,help,nodead] 治疗波(等级 4)")
+    assert(card.attributes["shift-macrotext2"] == "/cast [@party1,help,nodead] 治疗波(等级 4)")
+    assert(card.attributes["alt-type1"] == "none" and card.attributes["alt-type2"] == "none",
+        "Alt clicks must stay unbound to avoid WoW Self Cast Key hijacking")
 
     -- Learn Ancestral Spirit (2008) after login.
     book[#book + 1] = { "先祖之魂", 2008, "等级 1" }
     fire("SPELLS_CHANGED")
     assert(card.attributes.macrotext1 == "/cast [@party1,help,dead,nocombat] 先祖之魂; [@party1,help,nodead] 治疗波")
     assert(cards.raid40.attributes.macrotext1 == "/cast [@raid40,help,dead,nocombat] 先祖之魂; [@raid40,help,nodead] 治疗波")
-    assert(card.attributes["alt-macrotext1"] == "/cast [@party1,help,nodead] 治疗波(等级 4)",
-        "downrank Alt+Left should remain healing-only")
+    assert(card.attributes["shift-macrotext2"] == "/cast [@party1,help,nodead] 治疗波(等级 4)",
+        "downrank Shift+Right should remain healing-only")
     assert(#addon.TrainingLessons(addon.resolvedBindings) == 5, "resurrect/downrank should not alter lesson count")
     local legendFound = false
     for _, region in ipairs(NaiMaAssistHelp.regions) do
@@ -2284,7 +2286,7 @@ test("left-click macro resurrects dead teammates out of combat only when Ancestr
         == "/cast [@party1,help,dead,nocombat] AncestralSpirit; [@party1,help,nodead] HealingWave")
 end)
 
-test("downrank Alt bindings parse ranks, clamp to learned ranks, and ignore secret subNames", function()
+test("downrank Shift+Right/Middle bindings parse ranks, clamp to learned ranks, keep Alt unbound, and ignore secret subNames", function()
     local function restrictedOperation() error("Lua inspected a secret rank subName") end
     local opaque = { __eq = restrictedOperation, __lt = restrictedOperation, __tostring = restrictedOperation }
     local secretSub = setmetatable({}, opaque)
@@ -2300,17 +2302,19 @@ test("downrank Alt bindings parse ranks, clamp to learned ranks, and ignore secr
     local card, addon = login({ spells = book })
     issecretvalue = function(value) return rawequal(value, secretSub) end
     fire("SPELLS_CHANGED")
-    assert(card.attributes["alt-type1"] == "macro")
-    assert(card.attributes["alt-macrotext1"] == "/cast [@party1,help,nodead] 治疗波(等级 3)",
+    assert(card.attributes["shift-type2"] == "macro")
+    assert(card.attributes["shift-macrotext2"] == "/cast [@party1,help,nodead] 治疗波(等级 3)",
         "expected rank 4 default to clamp to highest learned rank 3")
-    assert(card.attributes["alt-type2"] == "macro")
-    assert(card.attributes["alt-macrotext2"] == "/cast [@party1,help,nodead] 治疗链(等级 1)")
+    assert(card.attributes["shift-type3"] == "macro")
+    assert(card.attributes["shift-macrotext3"] == "/cast [@party1,help,nodead] 治疗链(等级 1)")
+    assert(card.attributes["type3"] == "target", "bare middle-click must keep target selection")
+    assert(card.attributes["alt-type1"] == "none" and card.attributes["alt-type2"] == "none")
     assert(#addon.TrainingLessons(addon.resolvedBindings) == 2, "downrank bindings must not duplicate training lessons")
 
-    -- Learning Rank 4 upgrades Alt+Left automatically without changing saved settings.
+    -- Learning Rank 4 upgrades Shift+Right automatically without changing saved settings.
     book[#book + 1] = { "治疗波", 913, "等级 4" }
     fire("SPELLS_CHANGED")
-    assert(card.attributes["alt-macrotext1"] == "/cast [@party1,help,nodead] 治疗波(等级 4)")
+    assert(card.attributes["shift-macrotext2"] == "/cast [@party1,help,nodead] 治疗波(等级 4)")
 
     -- Sparse ranks: knowing Rank 1 and Rank 5 with target 4 clamps down to Rank 1, not up to Rank 5.
     local sparse = addon.ResolveBindings("SHAMAN", { ["治疗波"] = 939 }, noop,
@@ -2355,8 +2359,8 @@ test("downrank Alt bindings parse ranks, clamp to learned ranks, and ignore secr
         fire("SPELLS_CHANGED")
         assert(enCard.attributes.macrotext1 == "/cast [@party1,help,nodead] Healing Wave",
             "FutureSpell Ancestral Spirit should not bind resurrection")
-        assert(enCard.attributes["alt-macrotext1"] == "/cast [@party1,help,nodead] Healing Wave(Rank 4)")
-        assert(enCard.attributes["alt-macrotext2"] == "/cast [@party1,help,nodead] Chain Heal(Rank 1)")
+        assert(enCard.attributes["shift-macrotext2"] == "/cast [@party1,help,nodead] Healing Wave(Rank 4)")
+        assert(enCard.attributes["shift-macrotext3"] == "/cast [@party1,help,nodead] Chain Heal(Rank 1)")
     end)
     C_SpellBook, Enum = savedSpellBook, savedEnum
     assert(ok, err)
@@ -2374,8 +2378,8 @@ test("rank slash command configures wave/chain ranks, handles max/reset/invalid,
     SlashCmdList.NAIMAASSIST("help")
     assert(table.concat(messages, "\n"):find("/naima rank", 1, true), "help did not document /naima rank")
 
-    assert(card.attributes["alt-macrotext1"] == "/cast [@party1,help,nodead] 治疗波(等级 4)")
-    assert(card.attributes["alt-macrotext2"] == "/cast [@party1,help,nodead] 治疗链(等级 1)")
+    assert(card.attributes["shift-macrotext2"] == "/cast [@party1,help,nodead] 治疗波(等级 4)")
+    assert(card.attributes["shift-macrotext3"] == "/cast [@party1,help,nodead] 治疗链(等级 1)")
 
     messages = {}
     SlashCmdList.NAIMAASSIST("rank")
@@ -2383,12 +2387,12 @@ test("rank slash command configures wave/chain ranks, handles max/reset/invalid,
 
     SlashCmdList.NAIMAASSIST("rank wave 2")
     assert(NaiMaAssistCharDB.downranks and NaiMaAssistCharDB.downranks.wave == 2)
-    assert(card.attributes["alt-macrotext1"] == "/cast [@party1,help,nodead] 治疗波(等级 2)")
+    assert(card.attributes["shift-macrotext2"] == "/cast [@party1,help,nodead] 治疗波(等级 2)")
 
     SlashCmdList.NAIMAASSIST("rank chain max")
     assert(NaiMaAssistCharDB.downranks.chain == "max")
-    assert(card.attributes["alt-type2"] == "macro")
-    assert(card.attributes["alt-macrotext2"] == "/cast [@party1,help,nodead] 治疗链")
+    assert(card.attributes["shift-type3"] == "macro")
+    assert(card.attributes["shift-macrotext3"] == "/cast [@party1,help,nodead] 治疗链")
 
     -- Invalid rank arguments are rejected without mutating saved state.
     for _, bad in ipairs({ "wave 0", "wave -1", "wave nan", "wave inf", "wave 1.5", "wave abc", "bolt 2", "wave 4 extra" }) do
@@ -2410,34 +2414,34 @@ test("rank slash command configures wave/chain ranks, handles max/reset/invalid,
     assert(combatWrites.SetAttribute == 0, "rank command wrote secure attributes during combat")
     assert(NaiMaAssistCharDB.downranks.wave == 4)
     assert(table.concat(messages, "\n"):find("脱战后生效", 1, true))
-    assert(card.attributes["alt-macrotext1"] == "/cast [@party1,help,nodead] 治疗波(等级 2)")
+    assert(card.attributes["shift-macrotext2"] == "/cast [@party1,help,nodead] 治疗波(等级 2)")
 
     combat = false
     fire("PLAYER_REGEN_ENABLED")
-    assert(card.attributes["alt-macrotext1"] == "/cast [@party1,help,nodead] 治疗波(等级 4)")
+    assert(card.attributes["shift-macrotext2"] == "/cast [@party1,help,nodead] 治疗波(等级 4)")
 
     -- Reset single key and reset all.
     SlashCmdList.NAIMAASSIST("rank chain reset")
     assert(NaiMaAssistCharDB.downranks.chain == nil and NaiMaAssistCharDB.downranks.wave == 4)
-    assert(card.attributes["alt-macrotext2"] == "/cast [@party1,help,nodead] 治疗链(等级 1)")
+    assert(card.attributes["shift-macrotext3"] == "/cast [@party1,help,nodead] 治疗链(等级 1)")
 
     SlashCmdList.NAIMAASSIST("rank reset")
     assert(NaiMaAssistCharDB.downranks == nil)
-    assert(card.attributes["alt-macrotext1"] == "/cast [@party1,help,nodead] 治疗波(等级 4)")
-    assert(card.attributes["alt-macrotext2"] == "/cast [@party1,help,nodead] 治疗链(等级 1)")
+    assert(card.attributes["shift-macrotext2"] == "/cast [@party1,help,nodead] 治疗波(等级 4)")
+    assert(card.attributes["shift-macrotext3"] == "/cast [@party1,help,nodead] 治疗链(等级 1)")
 
     -- Saved downranks persist across login.
     local relogCard = login({ spells = rankedBook, saved = { downranks = { wave = 3, chain = "max" } } })
-    assert(relogCard.attributes["alt-macrotext1"] == "/cast [@party1,help,nodead] 治疗波(等级 3)")
-    assert(relogCard.attributes["alt-macrotext2"] == "/cast [@party1,help,nodead] 治疗链")
+    assert(relogCard.attributes["shift-macrotext2"] == "/cast [@party1,help,nodead] 治疗波(等级 3)")
+    assert(relogCard.attributes["shift-macrotext3"] == "/cast [@party1,help,nodead] 治疗链")
 
     -- Without rank subtexts in spellbook, explicit /naima rank still binds fallback spell macros.
     local plainCard = login({})
-    assert(plainCard.attributes["alt-type1"] == "none" and plainCard.attributes["alt-type2"] == "none")
+    assert(plainCard.attributes["shift-type2"] == "none" and plainCard.attributes["shift-type3"] == "none")
     SlashCmdList.NAIMAASSIST("rank wave 4")
     SlashCmdList.NAIMAASSIST("rank chain max")
-    assert(plainCard.attributes["alt-type1"] == "macro" and plainCard.attributes["alt-macrotext1"] == "/cast [@party1,help,nodead] 治疗波")
-    assert(plainCard.attributes["alt-type2"] == "macro" and plainCard.attributes["alt-macrotext2"] == "/cast [@party1,help,nodead] 治疗链")
+    assert(plainCard.attributes["shift-type2"] == "macro" and plainCard.attributes["shift-macrotext2"] == "/cast [@party1,help,nodead] 治疗波")
+    assert(plainCard.attributes["shift-type3"] == "macro" and plainCard.attributes["shift-macrotext3"] == "/cast [@party1,help,nodead] 治疗链")
 
     -- Safe before UI initialization (e.g. logged in during combat).
     local addon = loadFreshAddon({ combat = true, spells = rankedBook, db = {}, saved = {} })
@@ -2451,8 +2455,8 @@ test("rank slash command configures wave/chain ranks, handles max/reset/invalid,
     combat = false
     fire("PLAYER_REGEN_ENABLED")
     assert(addon.initialized)
-    assert(cards.party1.attributes["alt-macrotext1"] == "/cast [@party1,help,nodead] 治疗波(等级 3)")
-    assert(cards.party1.attributes["alt-macrotext2"] == "/cast [@party1,help,nodead] 治疗链")
+    assert(cards.party1.attributes["shift-macrotext2"] == "/cast [@party1,help,nodead] 治疗波(等级 3)")
+    assert(cards.party1.attributes["shift-macrotext3"] == "/cast [@party1,help,nodead] 治疗链")
 end)
 
 local function expectBorder(card, expectedState, expectedColor)
@@ -2778,19 +2782,19 @@ test("ShowAllSpellRanks=0 resolves lower ranks via IsSpellKnown, IsPlayerSpell, 
             return ""
         end
         local card = login({ spells = collapsedBook })
-        assert(card.attributes["alt-type1"] == "macro")
-        assert(card.attributes["alt-macrotext1"] == "/cast [@party1,help,nodead] 治疗波(等级 4)")
-        assert(card.attributes["alt-type2"] == "macro")
-        assert(card.attributes["alt-macrotext2"] == "/cast [@party1,help,nodead] 治疗链(等级 1)")
+        assert(card.attributes["shift-type2"] == "macro")
+        assert(card.attributes["shift-macrotext2"] == "/cast [@party1,help,nodead] 治疗波(等级 4)")
+        assert(card.attributes["shift-type3"] == "macro")
+        assert(card.attributes["shift-macrotext3"] == "/cast [@party1,help,nodead] 治疗链(等级 1)")
 
         -- Lower ranks without GetSpellSubtext synthesize cleanly from the spellbook's "等级 9" / "等级 3" template.
         SlashCmdList.NAIMAASSIST("rank wave 6")
-        assert(card.attributes["alt-macrotext1"] == "/cast [@party1,help,nodead] 治疗波(等级 6)")
+        assert(card.attributes["shift-macrotext2"] == "/cast [@party1,help,nodead] 治疗波(等级 6)")
         SlashCmdList.NAIMAASSIST("rank chain 2")
-        assert(card.attributes["alt-macrotext2"] == "/cast [@party1,help,nodead] 治疗链(等级 2)")
+        assert(card.attributes["shift-macrotext3"] == "/cast [@party1,help,nodead] 治疗链(等级 2)")
         -- Unlearned Rank 10 (AQ20 book 25357) clamps to highest learned Rank 9.
         SlashCmdList.NAIMAASSIST("rank wave 10")
-        assert(card.attributes["alt-macrotext1"] == "/cast [@party1,help,nodead] 治疗波(等级 9)")
+        assert(card.attributes["shift-macrotext2"] == "/cast [@party1,help,nodead] 治疗波(等级 9)")
 
         -- Pure template synthesis with English "Rank N" and IsPlayerSpell fallback (no GetSpellSubtext API).
         IsSpellKnown = nil
@@ -2808,8 +2812,8 @@ test("ShowAllSpellRanks=0 resolves lower ranks via IsSpellKnown, IsPlayerSpell, 
                 end,
             },
         })
-        assert(enCard.attributes["alt-macrotext1"] == "/cast [@party1,help,nodead] Healing Wave(Rank 4)")
-        assert(enCard.attributes["alt-macrotext2"] == "/cast [@party1,help,nodead] Chain Heal(Rank 1)")
+        assert(enCard.attributes["shift-macrotext2"] == "/cast [@party1,help,nodead] Healing Wave(Rank 4)")
+        assert(enCard.attributes["shift-macrotext3"] == "/cast [@party1,help,nodead] Chain Heal(Rank 1)")
 
         -- Throwing/secret IsSpellKnown falls through to C_SpellBook.IsSpellKnown + C_Spell.GetSpellSubtext,
         -- even when the spellbook entry omitted subName entirely.
@@ -2845,11 +2849,11 @@ test("ShowAllSpellRanks=0 resolves lower ranks via IsSpellKnown, IsPlayerSpell, 
         })
         issecretvalue = function(value) return rawequal(value, secretVal) end
         fire("SPELLS_CHANGED")
-        assert(modernCard.attributes["alt-macrotext1"] == "/cast [@party1,help,nodead] 治疗波(等级 4)")
-        assert(modernCard.attributes["alt-macrotext2"] == "/cast [@party1,help,nodead] 治疗链(等级 1)")
+        assert(modernCard.attributes["shift-macrotext2"] == "/cast [@party1,help,nodead] 治疗波(等级 4)")
+        assert(modernCard.attributes["shift-macrotext3"] == "/cast [@party1,help,nodead] 治疗链(等级 1)")
         -- Backfilled ranks synthesized from discovered C_Spell.GetSpellSubtext template also work.
         SlashCmdList.NAIMAASSIST("rank wave 2")
-        assert(modernCard.attributes["alt-macrotext1"] == "/cast [@party1,help,nodead] 治疗波(等级 2)")
+        assert(modernCard.attributes["shift-macrotext2"] == "/cast [@party1,help,nodead] 治疗波(等级 2)")
         assert(#NaiMaAssistDB.errors == 0)
     end)
     IsSpellKnown, IsPlayerSpell = savedIsSpellKnown, savedIsPlayerSpell
@@ -2889,8 +2893,8 @@ test("C_SpellBook falls back to bank 0 and item.name/item.subName when GetSpellB
         issecretvalue = function(value) return rawequal(value, secretName) or rawequal(value, secretSub) end
         fire("SPELLS_CHANGED")
         assert(card.attributes.macrotext1 == "/cast [@party1,help,nodead] 治疗波")
-        assert(card.attributes["alt-macrotext1"] == "/cast [@party1,help,nodead] 治疗波(等级 4)")
-        assert(card.attributes["alt-macrotext2"] == "/cast [@party1,help,nodead] 治疗链(等级 1)")
+        assert(card.attributes["shift-macrotext2"] == "/cast [@party1,help,nodead] 治疗波(等级 4)")
+        assert(card.attributes["shift-macrotext3"] == "/cast [@party1,help,nodead] 治疗链(等级 1)")
         assert(card.attributes.macrotext2 == "/cast [@party1,help,nodead] 次级治疗波")
         assert(#NaiMaAssistDB.errors == 0)
     end)

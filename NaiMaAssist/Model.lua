@@ -42,9 +42,10 @@ A.bindings = {
     { key = "Ctrl + 右键", modifier = "ctrl-", button = 2, id = 2870, name = "祛病术" },
 }
 
+-- Avoid Alt modifiers: WoW's default Self Cast Key (ALT) hijacks Alt+click casts onto player.
 A.downrankBindings = {
-    { key = "Alt + 左键", modifier = "alt-", button = 1, id = 331, name = "治疗波", downrankKey = "wave", defaultRank = 4 },
-    { key = "Alt + 右键", modifier = "alt-", button = 2, id = 1064, name = "治疗链", downrankKey = "chain", defaultRank = 1 },
+    { key = "Shift + 右键", modifier = "shift-", button = 2, id = 331, name = "治疗波", downrankKey = "wave", defaultRank = 4 },
+    { key = "Shift + 中键", modifier = "shift-", button = 3, id = 1064, name = "治疗链", downrankKey = "chain", defaultRank = 1 },
 }
 
 function A.ParseSpellRank(subName)
